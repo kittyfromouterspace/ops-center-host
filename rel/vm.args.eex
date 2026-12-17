@@ -1,0 +1,36 @@
+## Disable automatic fully-connected mesh.
+## Fusebox peers are connected explicitly by libcluster. Without this flag,
+## Erlang's global module detects cross-cookie nodes (OpsCenter, Build Agent)
+## and disconnects them to "prevent overlapping partitions" — breaking RPC.
+-connect_all false
+
+## Distribution port range. The listen ADDRESS is pinned per host by
+## rel/env.sh.eex (inet_dist_use_interface + ERL_EPMD_ADDRESS from
+## FUSEBOX_DIST_INTERFACE or the RELEASE_NODE host); firewall these ports and
+## 4369 to the management network regardless.
+-kernel inet_dist_listen_min 9200
+-kernel inet_dist_listen_max 9210
+
+## Increase max number of atoms (for dynamic VM names)
++t 1048576
+
+## Increase max number of processes
++P 1048576
+
+## Increase max number of ports (one per VM for Firecracker process monitoring)
++Q 65536
+
+## Enable SMP automatically based on available cores
+-smp auto
+
+## Increase distribution buffer size for large file transfers (16MB)
++zdbbl 16384
+
+## Heartbeat monitoring is enabled per-command via `rel/env.sh.eex`,
+## NOT baked in unconditionally. Unconditional `-heart` in vm.args
+## means every release invocation (including `eval`/`rpc`/`remote`)
+## inherits it, and a transient BEAM's clean exit fires HEART_COMMAND
+## 5s later, racing whatever spawned it. Caused the 2026-05-11
+## ops_center phantom-respawn outage; fusebox is structurally
+## identical and gets the same fix preemptively.
+

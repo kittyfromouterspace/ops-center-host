@@ -1,0 +1,10 @@
+# Quality allowlist
+#
+# Format: <category><TAB><path>
+#
+# Ratcheted debt by file (B-4751 best-gate adoption).
+
+# IO.puts inside an rpc command template string (remote snippet, not local logging).
+no_debug_output	lib/fusebox/control_plane.ex
+# Distribution node names from host config (bounded fleet host set).
+no_unsafe_atoms	lib/fusebox/client.ex

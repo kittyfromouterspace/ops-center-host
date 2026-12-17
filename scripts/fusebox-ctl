@@ -1,0 +1,520 @@
+#!/usr/bin/env bash
+#
+# fusebox-ctl — CLI wrapper for Fusebox VM management
+#
+# Translates firecracker-ctl-style commands into Fusebox RPC calls.
+# Requires the Fusebox BEAM node to be running.
+#
+# Usage:
+#   fusebox-ctl start <name> --image <path> [--memory MB] [--cpu N] [--ip IP] [--persistent] [--cluster-bridge NAME] [--cluster-ip IP] [--sidecar PATH]
+#   fusebox-ctl stop <name> [--force]
+#   fusebox-ctl ip <name>
+#   fusebox-ctl ssh <name> <command>
+#   fusebox-ctl push-env <name> <env-file>
+#   fusebox-ctl image-inject <base> <tarball> <output> [--env-file PATH] [--packages PATH]
+#   fusebox-ctl image-prebake <base> <output> --packages <file>
+#   fusebox-ctl list
+#   fusebox-ctl status <name>
+#   fusebox-ctl logs <name> [--lines N]
+#   fusebox-ctl eval '<elixir expression>'
+#   fusebox-ctl doctor
+#
+set -euo pipefail
+
+FUSEBOX_BIN="/opt/fusebox/bin/fusebox"
+FUSEBOX_USER="fusebox"
+FUSEBOX_HOME="${FUSEBOX_HOME:-/opt/fusebox}"
+FUSEBOX_ENV="${FUSEBOX_ENV:-/etc/fusebox/env}"
+
+# Run a Fusebox RPC command.
+#
+# Uses erl directly from the bundled ERTS instead of the Elixir release
+# wrapper script. The Elixir wrapper (releases/<vsn>/elixir) crashes on
+# boot with a persistent_term badarg because the embedded ERTS resolves
+# ROOTDIR to /opt/fusebox and tries to load start.boot from
+# /opt/fusebox/bin/ which doesn't exist (boot files are in releases/).
+#
+# Direct erl with explicit -boot and -boot_var flags works reliably.
+# The Elixir expression is written to a temp file and read by the Erlang
+# eval to avoid shell quoting issues with double quotes.
+rpc() {
+    local expr="$1"
+    # Optional RPC call timeout in ms (default 120s). Image bakes
+    # (prebake/inject) install a full toolchain via apk and need far
+    # longer than a normal control RPC — callers pass a bigger budget.
+    local call_timeout="${2:-120000}"
+
+    # Read cookie and node name from the env file
+    local cookie node_name
+    cookie=$(grep '^RELEASE_COOKIE=' "$FUSEBOX_ENV" | cut -d= -f2-)
+    node_name=$(grep '^RELEASE_NODE=' "$FUSEBOX_ENV" | cut -d= -f2-)
+
+    if [[ -z "$cookie" || -z "$node_name" ]]; then
+        echo "ERROR: Could not read RELEASE_COOKIE or RELEASE_NODE from $FUSEBOX_ENV" >&2
+        exit 1
+    fi
+
+    # Generate a unique node name for the hidden RPC caller
+    local rand_id
+    rand_id=$(dd count=1 bs=2 if=/dev/urandom 2>/dev/null | od -x | awk 'NR==1{print $2}')
+    local rpc_host
+    rpc_host=$(echo "$node_name" | cut -d@ -f2)
+    local rpc_node="rpc-${rand_id}@${rpc_host}"
+
+    # Find the release ERTS and boot files
+    local erts_bin
+    erts_bin=$(ls -d "$FUSEBOX_HOME"/erts-*/bin 2>/dev/null | head -1)
+    local rel_vsn_dir
+    rel_vsn_dir=$(ls -d "$FUSEBOX_HOME"/releases/*/start_clean.boot 2>/dev/null | head -1)
+    rel_vsn_dir=$(dirname "$rel_vsn_dir")
+
+    if [[ -z "$erts_bin" || ! -x "$erts_bin/erl" ]]; then
+        echo "ERROR: Could not find bundled ERTS in $FUSEBOX_HOME/erts-*/bin" >&2
+        exit 1
+    fi
+
+    if [[ -z "$rel_vsn_dir" || ! -f "$rel_vsn_dir/start_clean.boot" ]]; then
+        echo "ERROR: Could not find start_clean.boot in $FUSEBOX_HOME/releases/" >&2
+        exit 1
+    fi
+
+    # Write the Elixir expression to a temp file to avoid shell quoting issues.
+    # The Erlang eval reads this file and passes it to Code.eval_string on the
+    # remote Fusebox node.
+    local tmpfile argsfile
+    tmpfile=$(umask 077; mktemp /tmp/fusebox-rpc-XXXXXX.exs)
+    echo "$expr" > "$tmpfile"
+
+    # The cookie grants root-equivalent RPC on this host. Pass it through a
+    # 0600 args file, never on the command line, where /proc/<pid>/cmdline
+    # would show it to every local user.
+    argsfile=$(umask 077; mktemp /tmp/fusebox-rpc-args-XXXXXX)
+    printf -- '-setcookie %s\n' "$cookie" > "$argsfile"
+
+    # Match the node's transport: TLS distribution when the env file enables it.
+    local tls_optfile
+    tls_optfile=$(grep '^FUSEBOX_DIST_TLS_OPTFILE=' "$FUSEBOX_ENV" | cut -d= -f2- || true)
+    if [[ -n "$tls_optfile" ]]; then
+        printf -- '-proto_dist inet_tls -ssl_dist_optfile %s\n' "$tls_optfile" >> "$argsfile"
+    fi
+
+    # The helper node listens only on the address it talks to.
+    local dist_iface_args=()
+    if [[ "$rpc_host" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]]; then
+        dist_iface_args=(-kernel inet_dist_use_interface "{${rpc_host//./,}}")
+    fi
+
+    trap "rm -f '$tmpfile' '$argsfile'" EXIT
+
+    # Use erl directly with -boot and -boot_var to bypass the Elixir
+    # wrapper's ROOTDIR resolution bug. Code.eval_string runs the Elixir
+    # expression on the remote node and returns {result, bindings}.
+    # NOTE: -eval MUST be a single line — multi-line causes illegal_expr errors.
+    #
+    # Stderr is captured to a temp file. RPC errors (badrpc) are printed to
+    # stderr via the -eval itself before halt(1). Erlang boot noise (epmd
+    # warnings, protocol consolidation) is filtered out; any remaining
+    # stderr lines are forwarded so real errors are visible.
+    local stderrfile
+    stderrfile=$(mktemp /tmp/fusebox-rpc-err-XXXXXX)
+
+    "$erts_bin/erl" \
+        -noshell -hidden \
+        -boot "$rel_vsn_dir/start_clean" \
+        -boot_var RELEASE_LIB "$FUSEBOX_HOME/lib" \
+        -name "$rpc_node" \
+        -args_file "$argsfile" \
+        "${dist_iface_args[@]}" \
+        -kernel inet_dist_listen_min 9300 \
+        -kernel inet_dist_listen_max 9310 \
+        -eval "{ok, E} = file:read_file(\"${tmpfile}\"), case rpc:call('${node_name}', 'Elixir.Code', eval_string, [E], ${call_timeout}) of {badrpc, R} -> io:format(standard_error, \"RPC failed: ~p~n\", [R]), halt(1); {_, _} -> ok end, init:stop()." \
+        2>"$stderrfile"
+    local rc=$?
+
+    # Show meaningful stderr lines (filter erl boot noise)
+    if [[ -s "$stderrfile" ]]; then
+        grep -v -e '^$' -e 'Protocol .* not consolidat' "$stderrfile" >&2 || true
+    fi
+
+    rm -f "$tmpfile" "$argsfile" "$stderrfile"
+    trap - EXIT
+    return $rc
+}
+
+# Run a Fusebox eval command.
+#
+# Eval runs the expression on the RUNNING Fusebox node via RPC, not in a
+# standalone BEAM. This makes it useful for inspecting node state, running
+# diagnostics, etc. — the same semantics as `bin/fusebox eval`.
+#
+# The standalone approach (spawning a fresh erl) had two problems:
+# 1. OTP 28 persistent_term boot bug crashes the new BEAM
+# 2. The new BEAM can't access the running node's state
+#
+# By routing through rpc() we get full access to the running node.
+eval_cmd() {
+    local expr="$1"
+
+    # Route eval through rpc() which already handles connecting to
+    # the running node. The expression is executed directly — rpc()
+    # writes it to a temp file to avoid shell quoting issues.
+    rpc "$expr"
+}
+
+# Wait for the Fusebox node to be reachable (up to 30s)
+wait_for_fusebox() {
+    local attempts=0
+    while ! rpc ':ok' &>/dev/null; do
+        attempts=$((attempts + 1))
+        if [[ $attempts -ge 30 ]]; then
+            echo "ERROR: Fusebox node not reachable after 30s" >&2
+            exit 1
+        fi
+        sleep 1
+    done
+}
+
+cmd_start() {
+    local name=""
+    local image=""
+    local memory="512"
+    local cpu="1"
+    local ip=""
+    local persistent="false"
+    local cluster_bridge=""
+    local cluster_ip=""
+    local sidecar=""
+
+    name="$1"; shift
+
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            --image)      image="$2"; shift 2 ;;
+            --memory)     memory="$2"; shift 2 ;;
+            --cpu)        cpu="$2"; shift 2 ;;
+            --ip)         ip="$2"; shift 2 ;;
+            --persistent) persistent="true"; shift ;;
+            --cluster-bridge) cluster_bridge="$2"; shift 2 ;;
+            --cluster-ip)     cluster_ip="$2"; shift 2 ;;
+            --sidecar)        sidecar="$2"; shift 2 ;;
+            *) echo "Unknown option: $1" >&2; exit 1 ;;
+        esac
+    done
+
+    if [[ -z "$image" ]]; then
+        echo "ERROR: --image is required" >&2
+        exit 1
+    fi
+
+    # Build opts keyword list
+    local opts="image: \"$image\", memory: $memory, cpu: $cpu"
+    [[ -n "$ip" ]]             && opts="$opts, ip: \"$ip\""
+    [[ "$persistent" == "true" ]] && opts="$opts, persistent: true"
+    [[ -n "$cluster_bridge" ]] && opts="$opts, cluster_bridge: \"$cluster_bridge\""
+    [[ -n "$cluster_ip" ]]     && opts="$opts, cluster_ip: \"$cluster_ip\""
+    [[ -n "$sidecar" ]]        && opts="$opts, sidecar_drive: \"$sidecar\""
+
+    wait_for_fusebox
+    rpc "case Fusebox.VM.start(\"$name\", [$opts]) do {:ok, r} -> IO.puts(\"Started $name at #{r.ip}\"); :error -> IO.puts(\"ERROR: failed to start $name\"); exit(:fusebox_ctl_failed) end"
+}
+
+cmd_stop() {
+    local name="$1"; shift
+    local force="false"
+
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            --force) force="true"; shift ;;
+            *) shift ;;
+        esac
+    done
+
+    local opts="[]"
+    [[ "$force" == "true" ]] && opts="[force: true]"
+
+    rpc "Fusebox.VM.stop(\"$name\", $opts)"
+}
+
+cmd_ip() {
+    local name="$1"
+    rpc "case Fusebox.VM.ip(\"$name\") do {:ok, ip} -> IO.puts(ip); {:error, e} -> IO.puts(:stderr, \"ERROR: #{inspect(e)}\"); exit(:fusebox_ctl_failed) end"
+}
+
+cmd_ssh() {
+    local name="$1"; shift
+    local command="$*"
+    # Escape double quotes in the command
+    command="${command//\"/\\\"}"
+    rpc "case Fusebox.SSH.exec(\"$name\", \"$command\") do {:ok, %{stdout: out}} -> IO.write(out); {:error, e} -> IO.puts(:stderr, \"ERROR: #{inspect(e)}\"); exit(:fusebox_ctl_failed) end"
+}
+
+cmd_push_env() {
+    local name="$1"
+    local env_file="$2"
+    rpc "Fusebox.Env.push_to_vm(\"$name\", \"$env_file\")"
+}
+
+cmd_image_inject() {
+    local base="$1"; shift
+    local tarball="$1"; shift
+    local output="$1"; shift
+
+    local env_file=""
+    local packages=""
+
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            --env-file)  env_file="$2"; shift 2 ;;
+            --packages)  packages="$2"; shift 2 ;;
+            *) shift ;;
+        esac
+    done
+
+    local opts="base_image: \"$base\", tarball: \"$tarball\", output_image: \"$output\""
+    [[ -n "$env_file" ]] && opts="$opts, env_file: \"$env_file\""
+    [[ -n "$packages" ]] && opts="$opts, packages_file: \"$packages\""
+
+    wait_for_fusebox
+    # 15-min RPC budget — inject may install packages + resize a large rootfs.
+    rpc "case Fusebox.Image.inject([$opts]) do {:ok, _} -> IO.puts(\"Image injected: $output\"); {:error, e} -> IO.puts(:stderr, \"ERROR: #{inspect(e)}\"); exit(:fusebox_ctl_failed) end" 900000
+}
+
+cmd_image_prebake() {
+    local base="$1"; shift
+    local output="$1"; shift
+    local packages=""
+    local size=""
+
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            --packages) packages="$2"; shift 2 ;;
+            # --size <mb>: grow the base BEFORE apk add so the package set
+            # fits. Without it a toolchain-heavy project (build_agent: gcc +
+            # rust + erlang + elixir) ENOSPCs the 512 MB runtime-base, apk
+            # records the package in its DB but the files never land
+            # ("apk info git" present, /usr/bin/git gone), and the prebake
+            # produces a useless base. The image is sparsified after the
+            # grow, so a large --size is cheap on local disk. (B-124)
+            --size)     size="$2"; shift 2 ;;
+            *) shift ;;
+        esac
+    done
+
+    if [[ -z "$packages" ]]; then
+        echo "ERROR: --packages is required" >&2
+        exit 1
+    fi
+
+    local opts="base_image: \"$base\", output_image: \"$output\", packages_file: \"$packages\""
+    [[ -n "$size" ]] && opts="$opts, size_mb: $size"
+
+    wait_for_fusebox
+    # 15-min RPC budget: a full toolchain apk add (rust/erlang/elixir) far
+    # exceeds the default 120s. On error the inner expr exit()s the RPC
+    # worker (NOT System.halt, which would reboot fusebox); the reordered
+    # matcher in rpc() then surfaces it as a non-zero exit. (B-124)
+    rpc "case Fusebox.Image.prebake([$opts]) do {:ok, _} -> IO.puts(\"Prebaked: $output\"); {:error, e} -> IO.puts(:stderr, \"ERROR: #{inspect(e)}\"); exit(:fusebox_ctl_failed) end" 900000
+}
+
+# distribute-prebaked <local-path>: push a file (a prebaked base) to every
+# connected fusebox peer over BEAM distribution (WireGuard, cluster-cookie
+# auth) instead of scp. scp failed here on the non-default SSH port/publickey
+# and would read a sparse image as full; the cluster transport is already
+# authenticated and is the single cross-host channel fusebox owns. Written to
+# the SAME path on the peer. No peers connected -> no-op. 15-min budget.
+cmd_distribute_prebaked() {
+    local path="$1"
+    if [[ -z "$path" ]]; then
+        echo "ERROR: usage: fusebox-ctl distribute-prebaked <local-path>" >&2
+        exit 1
+    fi
+    if [[ ! -f "$path" ]]; then
+        echo "ERROR: not found: $path" >&2
+        exit 1
+    fi
+    local bn
+    bn=$(basename "$path")
+
+    wait_for_fusebox
+
+    # B-1440: the decision lives in the RELEASE (Fusebox.FileTransfer.distribute/1),
+    # not here. This wrapper is installed by Ansible from a local checkout and is
+    # not carried by the release, so logic kept in this script ships by neither
+    # `git push` nor the bootstrap-only playbooks — it goes live in git and stays
+    # dead in production. Keeping this a thin caller means the guard deploys with
+    # fusebox itself.
+    rpc "
+    case Fusebox.FileTransfer.distribute(\"$path\") do
+      {:ok, []} ->
+        IO.puts(\"no fusebox peers connected; skip $bn\")
+
+      {:ok, peers} ->
+        Enum.each(peers, fn peer -> IO.puts(\"distributed $bn -> #{peer}\") end)
+
+      {:error, {:unconfigured_peers, missing}} ->
+        IO.puts(:stderr, \"REFUSING to distribute $bn: #{inspect(missing)} connected to this \" <>
+          \"node but absent from its CLUSTER_NODES, so they would be SILENTLY SKIPPED (B-1440). \" <>
+          \"Re-render the env and restart fusebox here — ansible-playbook \" <>
+          \"playbooks/apply-fusebox-role.yml --tags env --limit <host> — then retry. \" <>
+          \"Nothing was distributed.\")
+
+        exit(:fusebox_ctl_failed)
+
+      {:error, {:send_failed, peer, reason}} ->
+        IO.puts(:stderr, \"FAIL distribute $bn -> #{peer}: #{inspect(reason)}\")
+        exit(:fusebox_ctl_failed)
+    end
+    " 900000
+}
+
+cmd_list() {
+    rpc "case Fusebox.VM.list() do {:ok, vms} -> Enum.each(vms, fn vm -> IO.puts(\"#{vm.name}\t#{vm.state}\t#{vm[:ip] || \"\"}\") end); e -> IO.inspect(e) end"
+}
+
+cmd_status() {
+    local name="$1"
+    rpc "IO.inspect(Fusebox.VM.status(\"$name\"))"
+}
+
+cmd_logs() {
+    local name=""
+    local lines=100
+
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            --lines) lines="$2"; shift 2 ;;
+            -n)      lines="$2"; shift 2 ;;
+            *)       [[ -z "$name" ]] && name="$1" || { echo "Unexpected argument: $1" >&2; exit 1; }; shift ;;
+        esac
+    done
+
+    [[ -n "$name" ]] || { echo "VM name required" >&2; exit 1; }
+
+    # Try serial.log first (legacy VMs), fall back to journalctl (systemd-managed VMs)
+    local serial_log="${FUSEBOX_HOME}/instances/${name}/serial.log"
+    if [[ -f "$serial_log" ]]; then
+        tail -n "$lines" "$serial_log"
+    else
+        journalctl -u "fusebox-vm-${name}.service" --no-pager -n "$lines"
+    fi
+}
+
+cmd_eval() {
+    eval_cmd "$1"
+}
+
+cmd_doctor() {
+    echo "=== Fusebox CLI Diagnostics ==="
+    echo ""
+
+    # Check release binary exists
+    echo -n "Release binary: "
+    if [[ -x "$FUSEBOX_BIN" ]]; then
+        echo "OK ($FUSEBOX_BIN)"
+    else
+        echo "MISSING or not executable ($FUSEBOX_BIN)"
+    fi
+
+    # Check ERTS directory
+    echo -n "Bundled ERTS: "
+    local erts_dir
+    erts_dir=$(ls -d /opt/fusebox/erts-* 2>/dev/null | head -1)
+    if [[ -n "$erts_dir" ]]; then
+        local erts_version
+        erts_version=$(basename "$erts_dir" | sed 's/^erts-//')
+        echo "OK ($erts_dir, ERTS $erts_version)"
+    else
+        echo "MISSING (/opt/fusebox/erts-* not found)"
+    fi
+
+    # Check system Erlang
+    echo -n "System Erlang: "
+    if command -v erl &>/dev/null; then
+        local sys_version
+        sys_version=$(erl -noshell -eval 'io:format("~s~n", [erlang:system_info(otp_release)]), halt().' 2>/dev/null || echo "unknown")
+        echo "OTP $sys_version ($(command -v erl))"
+        if [[ -n "$erts_dir" ]]; then
+            echo "  NOTE: System Erlang differs from bundled ERTS. fusebox-ctl uses bundled ERTS only."
+        fi
+    else
+        echo "not installed (OK — release uses bundled ERTS)"
+    fi
+
+    # Check env file
+    echo -n "Env file: "
+    if [[ -f "$FUSEBOX_ENV" ]]; then
+        echo "OK ($FUSEBOX_ENV)"
+        echo "  RELEASE_NODE=$(grep '^RELEASE_NODE=' "$FUSEBOX_ENV" | cut -d= -f2-)"
+        echo "  RELEASE_DISTRIBUTION=$(grep '^RELEASE_DISTRIBUTION=' "$FUSEBOX_ENV" | cut -d= -f2-)"
+    else
+        echo "MISSING ($FUSEBOX_ENV)"
+    fi
+
+    # Check fusebox systemd service
+    echo -n "Fusebox service: "
+    if systemctl is-active fusebox &>/dev/null; then
+        echo "RUNNING"
+    else
+        echo "NOT RUNNING"
+        echo "  Cannot test RPC — Fusebox must be running."
+        return 1
+    fi
+
+    # Check fusebox user can write tmp
+    echo -n "Tmp directory: "
+    local tmp_dir="$FUSEBOX_HOME/tmp"
+    if sudo -u "$FUSEBOX_USER" test -w "$tmp_dir" 2>/dev/null; then
+        echo "OK ($tmp_dir, writable by $FUSEBOX_USER)"
+    else
+        echo "PROBLEM ($tmp_dir not writable by $FUSEBOX_USER)"
+    fi
+
+    # Test RPC connection
+    echo -n "RPC connection: "
+    local rpc_result
+    if rpc_result=$(rpc ':ok' 2>&1); then
+        echo "OK"
+    else
+        echo "FAILED"
+        echo "  Error: $rpc_result"
+        return 1
+    fi
+
+    # Show node info
+    echo ""
+    echo "=== Node Info ==="
+    rpc 'IO.puts("Node: #{Node.self()}"); IO.puts("OTP: #{:erlang.system_info(:otp_release)}"); IO.puts("Peers: #{inspect(Node.list())}"); IO.puts("Uptime: #{div(System.monotonic_time(:second), 60)} min")'
+    echo ""
+    echo "All checks passed."
+}
+
+# -- Main --
+
+if [[ $# -lt 1 ]]; then
+    echo "Usage: fusebox-ctl <command> [args...]" >&2
+    echo "Commands: start, stop, ip, ssh, push-env, image-inject, image-prebake, list, status, logs, eval, doctor" >&2
+    exit 1
+fi
+
+command="$1"; shift
+
+case "$command" in
+    start)          cmd_start "$@" ;;
+    stop)           cmd_stop "$@" ;;
+    ip)             cmd_ip "$@" ;;
+    ssh)            cmd_ssh "$@" ;;
+    push-env)       cmd_push_env "$@" ;;
+    image-inject)   cmd_image_inject "$@" ;;
+    image-prebake)  cmd_image_prebake "$@" ;;
+    distribute-prebaked) cmd_distribute_prebaked "$@" ;;
+    list)           cmd_list ;;
+    status)         cmd_status "$@" ;;
+    logs)           cmd_logs "$@" ;;
+    eval)           cmd_eval "$1" ;;
+    doctor)         cmd_doctor ;;
+    *)
+        echo "Unknown command: $command" >&2
+    echo "Commands: start, stop, ip, ssh, push-env, image-inject, image-prebake, list, status, logs, eval, doctor" >&2
+        exit 1
+        ;;
+esac

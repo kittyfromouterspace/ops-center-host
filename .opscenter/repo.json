@@ -1,0 +1,26 @@
+{
+  "schema": 1,
+  "name": "fusebox",
+  "ops_project": "fusebox",
+  "gate": {
+    "command": "scripts/quality.sh gate",
+    "fix_command": "scripts/quality.sh fix",
+    "test_command": "scripts/quality.sh test",
+    "attest": true
+  },
+  "docs": {
+    "agents": "AGENTS.md"
+  },
+  "risk_paths": [
+    "lib/fusebox/**",
+    "lib/fusebox.ex",
+    "config/**",
+    "mix.exs",
+    "mix.lock",
+    "rel/**"
+  ],
+  "deploy": {
+    "strategy": "rolling",
+    "health_path": "/health"
+  }
+}

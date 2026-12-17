@@ -1,0 +1,696 @@
+#!/usr/bin/python3 -I
+"""fusebox-priv: the host agent's typed privileged helper.
+
+Installed root-owned (0755) at /usr/local/sbin/fusebox-priv. The agent
+account's sudoers policy grants `fusebox-priv *` instead of wildcard grants on
+mount, chown, cp, chroot, dd, zfs, systemd-run, ip and bridge. Every
+subcommand parses its arguments strictly and either executes ONE fixed argv
+(no shell) or performs the operation natively. Anything that does not match
+is refused with exit status 64 before anything runs.
+
+Configuration: /etc/fusebox-priv.json (must be root-owned and not group- or
+world-writable; it lives directly in /etc, never in a directory the agent
+account owns). `--config FILE` is honoured only with `--dry-run` or when not
+running as root (tests), so it can never widen what sudo grants.
+
+`--dry-run` validates and prints the argv as JSON; it never executes.
+
+Standard library only; `python3 -I` ignores the environment and user site.
+"""
+
+import json
+import os
+import pwd
+import grp
+import re
+import stat
+import sys
+
+CONFIG_PATH = "/etc/fusebox-priv.json"
+EX_USAGE = 64
+
+DEFAULTS = {
+    "data_root": "/var/lib/firecracker",
+    "scratch_roots": ["/tmp"],
+    "zfs_prefixes": [],
+    "firecracker_bin": "/usr/bin/firecracker",
+    "vmm_user": "firecracker",
+    "vmm_group": "fusebox",
+    "vm_slice": "firecracker.slice",
+    "vm_require_nonroot": False,
+    "require_mounted": True,
+    # chown-path targets: strictly inside one of these (None = data_root
+    # plus the bare-metal release staging directory).
+    "chown_roots": None,
+    "tap_pattern": r"^(tap-|cl-|t-)[a-z0-9_.-]{1,12}$",
+    "bridge_pattern": r"^(fc-bridge|br-[a-z0-9-]{1,12})$",
+}
+
+NAME_RE = re.compile(r"^[a-z0-9][a-z0-9_.-]{0,127}$")
+PKG_RE = re.compile(r"^(?:(?:so|cmd|pc):)?[a-z0-9][a-z0-9+._-]{0,127}$")
+DS_COMPONENT_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$")
+SNAP_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$")
+USER_RE = re.compile(r"^[a-z_][a-z0-9_-]{0,31}$")
+NUM_OWNER_RE = re.compile(r"^([0-9]{1,10}):([0-9]{1,10})$")
+MAC_RE = re.compile(r"^[0-9a-f]{2}(:[0-9a-f]{2}){5}$")
+MODES = {"0600": 0o600, "0640": 0o640, "0644": 0o644, "0700": 0o700, "0750": 0o750, "0755": 0o755}
+SCRATCH_KINDS = ("mount", "env", "verify")
+
+
+class Reject(Exception):
+    pass
+
+
+def reject(msg):
+    raise Reject(msg)
+
+
+# ── configuration ───────────────────────────────────────────────────────────
+
+
+def load_config(path, override):
+    cfg = dict(DEFAULTS)
+    if not os.path.exists(path):
+        return cfg
+    st = os.stat(path)
+    if not override and (st.st_uid != 0 or st.st_mode & 0o022):
+        reject("config must be root-owned and not group/world-writable")
+    with open(path, encoding="utf-8") as f:
+        data = json.load(f)
+    if not isinstance(data, dict):
+        reject("config must be a JSON object")
+    for key, value in data.items():
+        if key in DEFAULTS:
+            cfg[key] = value
+    return cfg
+
+
+def caller_ids():
+    """The invoking (unprivileged) user: sudo's SUDO_UID/GID, else ourselves."""
+    try:
+        return int(os.environ["SUDO_UID"]), int(os.environ["SUDO_GID"])
+    except (KeyError, ValueError):
+        return os.getuid(), os.getgid()
+
+
+# ── path checks ─────────────────────────────────────────────────────────────
+
+
+def abs_clean(path):
+    if not isinstance(path, str) or not path.startswith("/") or "\0" in path:
+        reject("path must be absolute: %r" % path)
+    parts = path.split("/")[1:]
+    if any(p in ("", ".", "..") for p in parts):
+        reject("path must be normalised: %r" % path)
+    return path
+
+
+def under(path, root):
+    root = root.rstrip("/")
+    return path == root or path.startswith(root + "/")
+
+
+def scratch_mount(cfg, path, kinds=SCRATCH_KINDS, must_be_mounted=False):
+    """A private scratch mount point the agent created: <root>/fusebox-<kind>-<id>."""
+    abs_clean(path)
+    parent, name = os.path.split(path)
+    m = re.match(r"^fusebox-(%s)-[A-Za-z0-9._-]{1,128}$" % "|".join(kinds), name)
+    if not m or parent not in [r.rstrip("/") for r in cfg["scratch_roots"]]:
+        reject("not an agent scratch mount point: %r" % path)
+    try:
+        st = os.lstat(path)
+    except FileNotFoundError:
+        reject("mount point does not exist: %r" % path)
+    if not stat.S_ISDIR(st.st_mode):
+        reject("mount point is not a directory (or is a symlink): %r" % path)
+    if must_be_mounted and cfg["require_mounted"] and not os.path.ismount(path):
+        reject("not a mounted file system: %r" % path)
+    return m.group(1)
+
+
+def readable_source(cfg, path):
+    """A regular file (not a symlink) that the caller owns, or a single-link
+    file inside the data root. Opened later with O_NOFOLLOW."""
+    abs_clean(path)
+    try:
+        st = os.lstat(path)
+    except FileNotFoundError:
+        reject("source does not exist: %r" % path)
+    if not stat.S_ISREG(st.st_mode):
+        reject("source is not a regular file: %r" % path)
+    uid, _ = caller_ids()
+    in_root = under(os.path.realpath(path), os.path.realpath(cfg["data_root"]))
+    if st.st_uid == uid or (in_root and st.st_nlink == 1):
+        return path
+    reject("source is neither the caller's nor in the data root: %r" % path)
+
+
+def check_dataset(cfg, name, strictly_below=True):
+    if not isinstance(name, str) or name.startswith("-"):
+        reject("bad dataset: %r" % name)
+    parts = name.split("/")
+    if not all(DS_COMPONENT_RE.match(p) for p in parts) or any(p in (".", "..") for p in parts):
+        reject("bad dataset: %r" % name)
+    for prefix in cfg["zfs_prefixes"]:
+        if name.startswith(prefix + "/") or (not strictly_below and name == prefix):
+            return name
+    reject("dataset outside the configured prefixes: %r" % name)
+
+
+def check_snapshot(cfg, name):
+    if not isinstance(name, str) or name.count("@") != 1:
+        reject("bad snapshot: %r" % name)
+    ds, snap = name.split("@")
+    check_dataset(cfg, ds, strictly_below=False)
+    if not SNAP_NAME_RE.match(snap):
+        reject("bad snapshot name: %r" % name)
+    return name
+
+
+def check_zvol(cfg, dev):
+    abs_clean(dev)
+    if not dev.startswith("/dev/zvol/"):
+        reject("not a zvol device: %r" % dev)
+    check_dataset(cfg, dev[len("/dev/zvol/"):])
+    if os.path.exists(dev):
+        real = os.path.realpath(dev)
+        if not re.match(r"^/dev/zd[0-9]+$", real) or not stat.S_ISBLK(os.stat(real).st_mode):
+            reject("zvol path does not resolve to a zvol: %r" % dev)
+    return dev
+
+
+def check_rel(rel):
+    if not isinstance(rel, str) or rel == "" or rel.startswith("/") or "\0" in rel:
+        reject("relative path required: %r" % rel)
+    parts = rel.split("/")
+    if any(p in ("", ".", "..") for p in parts):
+        reject("unsafe relative path: %r" % rel)
+    return parts
+
+
+def iface(cfg, name, kind):
+    pattern = cfg["tap_pattern"] if kind == "tap" else cfg["bridge_pattern"]
+    if not isinstance(name, str) or len(name) > 15 or not re.match(pattern, name):
+        reject("%s name not allowed: %r" % (kind, name))
+    return name
+
+
+def arity(args, n, m=None):
+    m = n if m is None else m
+    if not (n <= len(args) <= m):
+        reject("wrong number of arguments")
+
+
+# ── exec subcommands: each returns ONE argv ─────────────────────────────────
+
+
+def cmd_mount(cfg, args):
+    arity(args, 2, 3)
+    src, mnt = args[0], args[1]
+    kind = scratch_mount(cfg, mnt)
+    if os.path.ismount(mnt):
+        reject("already mounted: %r" % mnt)
+    if src.startswith("/dev/"):
+        check_zvol(cfg, src)
+        opts = []
+    else:
+        readable_source(cfg, src)
+        opts = ["loop"]
+    opts += {"env": ["nosymfollow", "nosuid", "nodev"], "mount": ["nosuid"], "verify": ["nosuid", "nodev"]}[kind]
+    if len(args) == 3:
+        if args[2] != "ro":
+            reject("only the 'ro' mount flag may be requested")
+        opts.append("ro")
+    return ["mount", "-t", "ext4", "-o", ",".join(opts), src, mnt]
+
+
+def cmd_umount(cfg, args):
+    arity(args, 1)
+    scratch_mount(cfg, args[0])
+    return ["umount", args[0]]
+
+
+def cmd_umount_lazy(cfg, args):
+    arity(args, 1)
+    scratch_mount(cfg, args[0])
+    return ["umount", "-l", args[0]]
+
+
+def cmd_chown_tree(cfg, args):
+    arity(args, 2)
+    who, mnt = args
+    scratch_mount(cfg, mnt, kinds=("mount",), must_be_mounted=True)
+    if who == "agent":
+        owner = "%d:%d" % caller_ids()
+    elif who == "root":
+        owner = "0:0"
+    else:
+        reject("owner must be 'agent' or 'root'")
+    return ["chown", "-R", "-P", owner, mnt]
+
+
+def cmd_chown_path(cfg, args):
+    arity(args, 2)
+    owner, path = args
+    if owner.count(":") != 1:
+        reject("owner must be user:group")
+    user, group = owner.split(":")
+    if not USER_RE.match(user) or not USER_RE.match(group):
+        reject("bad owner: %r" % owner)
+    try:
+        uid, gid = pwd.getpwnam(user).pw_uid, grp.getgrnam(group).gr_gid
+    except KeyError:
+        reject("unknown user or group: %r" % owner)
+    if uid == 0 or gid == 0:
+        reject("may not hand files to root")
+    abs_clean(path)
+    roots = cfg["chown_roots"] or [cfg["data_root"], "/opt/fusebox-staging"]
+    real = os.path.realpath(path)
+    inside = any(under(real, os.path.realpath(r)) and real != os.path.realpath(r) for r in roots)
+    if real != path or not inside:
+        reject("path must be strictly inside a chown root: %r" % path)
+    return ["chown", "-R", "-P", "%d:%d" % (uid, gid), real]
+
+
+def cmd_apk(cfg, args):
+    if len(args) < 2:
+        reject("wrong number of arguments")
+    mnt, op, rest = args[0], args[1], args[2:]
+    scratch_mount(cfg, mnt, kinds=("mount",), must_be_mounted=True)
+    if op == "update" and not rest:
+        return ["chroot", mnt, "apk", "update", "--no-cache"]
+    if op == "info":
+        flags = ["-e"] if rest[:1] == ["-e"] else []
+        pkgs = rest[len(flags):]
+        if len(pkgs) != 1:
+            reject("apk info takes one package")
+    elif op == "add":
+        flags, pkgs = ["--no-cache"], rest
+        if not pkgs:
+            reject("apk add needs packages")
+    else:
+        reject("apk operation not allowed: %r" % op)
+    for p in pkgs:
+        if not PKG_RE.match(p):
+            reject("bad package name: %r" % p)
+    return ["chroot", mnt, "apk", op] + flags + pkgs
+
+
+def cmd_dd_zvol(cfg, args):
+    arity(args, 2)
+    src, dev = args
+    readable_source(cfg, src)
+    check_zvol(cfg, dev)
+    return ["dd", "if=" + src, "of=" + dev, "bs=1M", "conv=sparse"]
+
+
+def cmd_zfs_create_zvol(cfg, args):
+    arity(args, 2)
+    size, ds = args
+    if not re.match(r"^[1-9][0-9]{0,15}$", size):
+        reject("size must be a byte count")
+    return ["zfs", "create", "-V", size, "-o", "volblocksize=16K", check_dataset(cfg, ds)]
+
+
+def cmd_zfs_clone(cfg, args):
+    arity(args, 2)
+    return ["zfs", "clone", check_snapshot(cfg, args[0]), check_dataset(cfg, args[1])]
+
+
+def cmd_zfs_snapshot(cfg, args):
+    arity(args, 1)
+    return ["zfs", "snapshot", check_snapshot(cfg, args[0])]
+
+
+def cmd_zfs_destroy(cfg, args):
+    arity(args, 1)
+    return ["zfs", "destroy", "-r", check_dataset(cfg, args[0])]
+
+
+def cmd_zfs_send_estimate(cfg, args):
+    arity(args, 1, 2)
+    to = check_snapshot(cfg, args[0])
+    if len(args) == 2:
+        return ["zfs", "send", "-nP", "-i", check_snapshot(cfg, args[1]), to]
+    return ["zfs", "send", "-nP", to]
+
+
+# Property allowlist for vm-start: key -> value validator.
+def _caps(v):
+    return all(c in ("CAP_NET_ADMIN", "CAP_DAC_OVERRIDE") for c in v.split())
+
+
+def vm_property_rules(cfg):
+    instances = os.path.join(cfg["data_root"], "instances")
+
+    def rw_paths(v):
+        paths = v.split()
+        for p in paths:
+            try:
+                abs_clean(p)
+            except Reject:
+                return False
+            if not under(p, instances) or p == instances.rstrip("/"):
+                return False
+        return bool(paths)
+
+    fixed = lambda *ok: (lambda v: v in ok)
+    return {
+        "Type": fixed("exec"),
+        "KillSignal": fixed("SIGTERM"),
+        "TimeoutStopSec": lambda v: re.match(r"^[0-9]{1,4}$", v) is not None,
+        "Restart": fixed("no"),
+        "MemoryHigh": lambda v: re.match(r"^[0-9]{1,9}M$", v) is not None,
+        "MemoryMax": lambda v: re.match(r"^[0-9]{1,9}M$", v) is not None,
+        "MemorySwapMax": lambda v: re.match(r"^[0-9]{1,9}M?$", v) is not None,
+        "UMask": fixed("0000", "0007"),
+        "CapabilityBoundingSet": _caps,
+        "User": fixed(cfg["vmm_user"]),
+        "Group": fixed(cfg["vmm_group"]),
+        "NoNewPrivileges": fixed("yes"),
+        "ProtectSystem": fixed("strict"),
+        "ReadWritePaths": rw_paths,
+        "ProtectHome": fixed("yes"),
+        "PrivateTmp": fixed("yes"),
+        "ProtectKernelTunables": fixed("yes"),
+        "ProtectKernelModules": fixed("yes"),
+        "ProtectKernelLogs": fixed("yes"),
+        "ProtectControlGroups": fixed("yes"),
+        "ProtectClock": fixed("yes"),
+        "ProtectHostname": fixed("yes"),
+        "RestrictSUIDSGID": fixed("yes"),
+        "RestrictNamespaces": fixed("yes"),
+        "RestrictRealtime": fixed("yes"),
+        "LockPersonality": fixed("yes"),
+        "RestrictAddressFamilies": fixed("AF_UNIX"),
+        "DevicePolicy": fixed("closed"),
+        "DeviceAllow": fixed("/dev/kvm rw", "/dev/net/tun rw", "block-zvol rw"),
+    }
+
+
+def cmd_vm_start(cfg, args):
+    if len(args) < 3 or "--" not in args:
+        reject("usage: vm-start <vm> [--property=K=V ...] -- <vmm> [flags]")
+    name = args[0]
+    if not NAME_RE.match(name):
+        reject("bad VM name: %r" % name)
+    sep = args.index("--")
+    props, vmm = args[1:sep], args[sep + 1:]
+    rules = vm_property_rules(cfg)
+    seen_user = False
+    for p in props:
+        m = re.match(r"^--property=([A-Za-z]+)=(.*)$", p)
+        if not m or m.group(1) not in rules or not rules[m.group(1)](m.group(2)):
+            reject("systemd-run argument not allowed: %r" % p)
+        seen_user = seen_user or m.group(1) == "User"
+    if cfg["vm_require_nonroot"] and not seen_user:
+        reject("this host requires the VMM to run as the dedicated user")
+    if not vmm or vmm[0] != cfg["firecracker_bin"]:
+        reject("only the pinned VMM binary may be started")
+    data_root = cfg["data_root"]
+    i, flags = 1, vmm[1:]
+    valued = {"--api-sock": "path", "--config-file": "path", "--log-path": "path", "--id": "name", "--level": "level"}
+    bare = {"--boot-timer", "--show-level", "--show-log-origin"}
+    i = 0
+    while i < len(flags):
+        f = flags[i]
+        if f in bare:
+            i += 1
+            continue
+        if f not in valued or i + 1 >= len(flags):
+            reject("VMM flag not allowed: %r" % f)
+        v = flags[i + 1]
+        kind = valued[f]
+        if kind == "path":
+            abs_clean(v)
+            if not under(v, data_root) and not (f == "--config-file" and _caller_owned_file(v)):
+                reject("VMM path outside the data root: %r" % v)
+        elif kind == "name" and not NAME_RE.match(v):
+            reject("bad VMM id: %r" % v)
+        elif kind == "level" and v not in ("Error", "Warning", "Info", "Debug", "Trace", "Off"):
+            reject("bad VMM log level: %r" % v)
+        i += 2
+    return [
+        "systemd-run",
+        "--unit=fusebox-vm-" + name,
+        "--slice=" + cfg["vm_slice"],
+        "--description=Firecracker VM: " + name,
+    ] + props + vmm
+
+
+def _caller_owned_file(path):
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return False
+    return stat.S_ISREG(st.st_mode) and st.st_uid == caller_ids()[0]
+
+
+def cmd_tap_add(cfg, args):
+    arity(args, 1, 2)
+    argv = ["ip", "tuntap", "add", "dev", iface(cfg, args[0], "tap"), "mode", "tap"]
+    if len(args) == 2:
+        if args[1] != cfg["vmm_user"]:
+            reject("tap owner must be the VMM user")
+        argv += ["user", args[1]]
+    return argv
+
+
+def cmd_tap_del(cfg, args):
+    arity(args, 1)
+    return ["ip", "link", "del", iface(cfg, args[0], "tap")]
+
+
+def cmd_link_up(cfg, args):
+    arity(args, 1)
+    return ["ip", "link", "set", iface(cfg, args[0], "tap"), "up"]
+
+
+def cmd_link_master(cfg, args):
+    arity(args, 2)
+    return ["ip", "link", "set", iface(cfg, args[0], "tap"), "master", iface(cfg, args[1], "bridge")]
+
+
+def cmd_link_mtu(cfg, args):
+    arity(args, 2)
+    if not re.match(r"^[0-9]{3,4}$", args[1]) or not 576 <= int(args[1]) <= 9000:
+        reject("bad MTU")
+    return ["ip", "link", "set", iface(cfg, args[0], "tap"), "mtu", args[1]]
+
+
+def cmd_bridge_isolate(cfg, args):
+    arity(args, 1)
+    return ["bridge", "link", "set", "dev", iface(cfg, args[0], "tap"), "learning", "off", "flood", "off"]
+
+
+def cmd_fdb_replace(cfg, args):
+    arity(args, 2)
+    if not MAC_RE.match(args[0]):
+        reject("bad MAC")
+    return ["bridge", "fdb", "replace", args[0], "dev", iface(cfg, args[1], "tap"), "master", "static"]
+
+
+EXEC = {
+    "mount": cmd_mount,
+    "umount": cmd_umount,
+    "umount-lazy": cmd_umount_lazy,
+    "chown-tree": cmd_chown_tree,
+    "chown-path": cmd_chown_path,
+    "apk": cmd_apk,
+    "dd-zvol": cmd_dd_zvol,
+    "zfs-create-zvol": cmd_zfs_create_zvol,
+    "zfs-clone": cmd_zfs_clone,
+    "zfs-snapshot": cmd_zfs_snapshot,
+    "zfs-destroy": cmd_zfs_destroy,
+    "zfs-send-estimate": cmd_zfs_send_estimate,
+    "vm-start": cmd_vm_start,
+    "tap-add": cmd_tap_add,
+    "tap-del": cmd_tap_del,
+    "link-up": cmd_link_up,
+    "link-master": cmd_link_master,
+    "link-mtu": cmd_link_mtu,
+    "bridge-isolate": cmd_bridge_isolate,
+    "fdb-replace": cmd_fdb_replace,
+}
+
+
+# ── native in-mount writes ──────────────────────────────────────────────────
+
+
+def open_parent(mnt, parts, create=False, mode=0o755):
+    """Walk parts[:-1] from the mount point with O_NOFOLLOW; return a dir fd."""
+    fd = os.open(mnt, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        for part in parts[:-1]:
+            if create:
+                try:
+                    os.mkdir(part, mode, dir_fd=fd)
+                except FileExistsError:
+                    pass
+            try:
+                nfd = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
+            except OSError as e:
+                reject("unsafe or missing path component %r: %s" % (part, e.strerror))
+            os.close(fd)
+            fd = nfd
+        return fd
+    except BaseException:
+        os.close(fd)
+        raise
+
+
+def refuse_symlink_at(dfd, name):
+    try:
+        st = os.lstat(name, dir_fd=dfd)
+    except FileNotFoundError:
+        return None
+    if stat.S_ISLNK(st.st_mode):
+        reject("target is a symlink: %r" % name)
+    return st
+
+
+def parse_owner(text):
+    m = NUM_OWNER_RE.match(text)
+    if not m:
+        reject("owner must be numeric uid:gid")
+    return int(m.group(1)), int(m.group(2))
+
+
+def native_mkdir_in(cfg, args, dry):
+    arity(args, 2, 3)
+    mnt, rel = args[0], args[1]
+    scratch_mount(cfg, mnt, kinds=("env",), must_be_mounted=True)
+    parts = check_rel(rel)
+    mode = MODES.get(args[2]) if len(args) == 3 else 0o755
+    if mode is None:
+        reject("mode not allowed")
+    if dry:
+        return {"native": "mkdir-in", "target": os.path.join(mnt, rel)}
+    fd = open_parent(mnt, parts + ["x"], create=True, mode=mode)
+    os.close(fd)
+    return None
+
+
+def native_install_file(cfg, args, dry):
+    arity(args, 4, 5)
+    src, mnt, rel, mode_s = args[:4]
+    readable_source(cfg, src)
+    scratch_mount(cfg, mnt, kinds=("env",), must_be_mounted=True)
+    parts = check_rel(rel)
+    if mode_s not in MODES:
+        reject("mode not allowed: %r" % mode_s)
+    owner = parse_owner(args[4]) if len(args) == 5 else None
+    if dry:
+        return {"native": "install-file", "src": src, "target": os.path.join(mnt, rel), "mode": mode_s}
+    sfd = os.open(src, os.O_RDONLY | os.O_NOFOLLOW)
+    dfd = open_parent(mnt, parts)
+    try:
+        if not stat.S_ISREG(os.fstat(sfd).st_mode):
+            reject("source is not a regular file")
+        st = refuse_symlink_at(dfd, parts[-1])
+        if st is not None:
+            if stat.S_ISDIR(st.st_mode):
+                reject("target is a directory")
+            os.unlink(parts[-1], dir_fd=dfd)
+        ofd = os.open(
+            parts[-1], os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, MODES[mode_s], dir_fd=dfd
+        )
+        try:
+            while True:
+                chunk = os.read(sfd, 1 << 20)
+                if not chunk:
+                    break
+                os.write(ofd, chunk)
+            if owner is not None:
+                os.fchown(ofd, *owner)
+            os.fchmod(ofd, MODES[mode_s])
+        finally:
+            os.close(ofd)
+    finally:
+        os.close(dfd)
+        os.close(sfd)
+    return None
+
+
+def native_chown_in(cfg, args, dry):
+    arity(args, 3)
+    mnt, rel, owner_s = args
+    scratch_mount(cfg, mnt, kinds=("env",), must_be_mounted=True)
+    parts = check_rel(rel)
+    owner = parse_owner(owner_s)
+    if dry:
+        return {"native": "chown-in", "target": os.path.join(mnt, rel), "owner": owner_s}
+    dfd = open_parent(mnt, parts)
+    try:
+        if refuse_symlink_at(dfd, parts[-1]) is None:
+            reject("target does not exist")
+        os.chown(parts[-1], owner[0], owner[1], dir_fd=dfd, follow_symlinks=False)
+    finally:
+        os.close(dfd)
+    return None
+
+
+NATIVE = {"mkdir-in": native_mkdir_in, "install-file": native_install_file, "chown-in": native_chown_in}
+
+TOOLS = {
+    "mount": ["/usr/bin/mount", "/bin/mount"],
+    "umount": ["/usr/bin/umount", "/bin/umount"],
+    "chown": ["/usr/bin/chown", "/bin/chown"],
+    "chroot": ["/usr/sbin/chroot", "/usr/bin/chroot"],
+    "dd": ["/usr/bin/dd", "/bin/dd"],
+    "zfs": ["/usr/sbin/zfs", "/sbin/zfs"],
+    "systemd-run": ["/usr/bin/systemd-run"],
+    "ip": ["/usr/sbin/ip", "/usr/bin/ip", "/sbin/ip"],
+    "bridge": ["/usr/sbin/bridge", "/usr/bin/bridge", "/sbin/bridge"],
+}
+
+
+def resolve_tool(name):
+    for candidate in TOOLS[name]:
+        if os.path.isfile(candidate) and os.access(candidate, os.X_OK):
+            return candidate
+    reject("tool not installed: %s" % name)
+
+
+def main(argv):
+    dry = False
+    cfg_path, override = CONFIG_PATH, False
+    while argv and argv[0].startswith("--"):
+        flag = argv.pop(0)
+        if flag == "--dry-run":
+            dry = True
+        elif flag == "--config" and argv:
+            cfg_path, override = argv.pop(0), True
+        else:
+            reject("unknown option: %r" % flag)
+    if override and not (dry or os.geteuid() != 0):
+        reject("--config is only honoured with --dry-run or when not root")
+    if not argv:
+        reject("missing subcommand")
+    verb, args = argv[0], argv[1:]
+    cfg = load_config(cfg_path, override)
+
+    if verb in NATIVE:
+        result = NATIVE[verb](cfg, args, dry)
+        if dry:
+            print(json.dumps(result))
+        return 0
+    if verb not in EXEC:
+        reject("unknown subcommand: %r" % verb)
+    out = EXEC[verb](cfg, args)
+    if dry:
+        print(json.dumps({"argv": out}))
+        return 0
+    path = resolve_tool(out[0])
+    os.execve(path, [path] + out[1:], {"PATH": "/usr/sbin:/usr/bin:/sbin:/bin", "LANG": "C.UTF-8"})
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main(sys.argv[1:]))
+    except Reject as e:
+        sys.stderr.write("fusebox-priv: rejected: %s\n" % e)
+        sys.exit(EX_USAGE)
+    except (OSError, ValueError) as e:
+        sys.stderr.write("fusebox-priv: failed: %s\n" % e)
+        sys.exit(1)

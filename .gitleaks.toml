@@ -1,0 +1,72 @@
+# gitleaks configuration — read by `scripts/quality.sh secret_scan`
+# (tracked working tree) and `secret_scan_history` (all refs).
+#
+# EXTENDS the upstream default rule set; it never replaces it. Every
+# allowlist is scoped as narrowly as the finding allows (a path AND a
+# pattern) with the reason it is safe. A real credential is never
+# allowlisted — it is rotated and removed. History-only findings that
+# are safe live in `.gitleaksignore` (by fingerprint), each with a reason.
+
+title = "ops-center-host"
+
+[extend]
+useDefault = true
+
+# Cloudflare Tunnel tokens are full credentials; no default rule covers them.
+[[rules]]
+id = "cloudflare-tunnel-token"
+description = "Cloudflare Tunnel token passed to cloudflared"
+regex = '''cloudflared\b[^\n]*?--token[ =]["']?([A-Za-z0-9+/_\-]{40,}={0,2})'''
+secretGroup = 1
+keywords = ["cloudflared"]
+
+# Dev/test-only signing secrets: config/dev.exs + config/test.exs carry
+# env-first values with obviously-fake fallbacks (B-4729 scrub). Scoped
+# to the key NAMES in those files — a different credential pasted into
+# the same files is still reported.
+[[allowlists]]
+description = "dev/test-only signing secrets (env-first, fake fallbacks)"
+condition = "AND"
+paths = ['''^config/(dev|test)\.exs$''']
+regexTarget = "line"
+regexes = ['''\b(secret_key_base|token_signing_secret|oauth2_signing_secret)\b''']
+
+# HAProxy stats socket documented placeholder credentials in runbooks
+# (admin:admin is the conventional example; real deployments set their own).
+[[allowlists]]
+description = "HAProxy stats example credentials in runbooks (placeholder)"
+condition = "AND"
+paths = ['''^infrastructure/runbooks/''']
+regexTarget = "line"
+regexes = ['''curl\b[^\n]*-u admin:admin''']
+
+# Code that CONSTRUCTS a PEM header string for generated deploy keys —
+# the literal is a format marker, no key material follows it in-tree.
+[[allowlists]]
+description = "PEM header construction in github_provisioner (no key material)"
+condition = "AND"
+paths = ['''^lib/ops_center/infrastructure/github_provisioner\.ex$''']
+regexTarget = "line"
+regexes = ['''-----BEGIN OPENSSH PRIVATE KEY-----''']
+
+# Synthetic secret-shaped fixtures: the refusal tests (fleet control
+# secret guard, backlog write gate, signal emission) deliberately carry
+# PEM/JWT-shaped sample strings to prove detection. Scoped to test/.
+[[allowlists]]
+description = "synthetic secret-shape fixtures in tests (refusal-test samples)"
+condition = "AND"
+paths = ['''^test/''']
+regexTarget = "line"
+regexes = [
+  '''-----BEGIN [A-Z ]*PRIVATE KEY-----''',
+  '''eyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}''',
+]
+
+# Path construction mentioning a key FILENAME (no key material): the
+# per-VM ssh pubkey path joins a directory with "id_ed25519.pub".
+[[allowlists]]
+description = "ssh pubkey path construction in instance.ex (filename only, no key)"
+condition = "AND"
+paths = ['''^lib/fusebox/vm/instance\.ex$''']
+regexTarget = "line"
+regexes = ['''ssh_key_dir''']

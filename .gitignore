@@ -1,0 +1,39 @@
+# The directory Mix will write compiled artifacts to.
+/_build/
+
+# If you run "mix test --cover", coverage assets end up here.
+/cover/
+
+# The directory Mix downloads your dependencies sources to.
+/deps/
+
+# Where third-party dependencies like ExDoc output generated docs.
+/doc/
+
+# Temporary files, for example, from tests.
+/tmp/
+
+# If the VM crashes, it generates a dump, let's ignore it too.
+erl_crash.dump
+
+# Also ignore archive artifacts (built via "mix archive.build").
+*.ez
+
+# Ignore package tarball (built via "mix hex.build").
+fusebox-*.tar
+
+Mnesia.nonode@nohost/
+priv/ssh/id_*
+.claude/worktrees/
+
+# Runtime state: the SSH client appends host keys here at runtime (dev/test
+# endpoints included). Nothing in lib/config/rel reads the tracked copy.
+/priv/ssh/known_hosts
+
+# Local agent/editor state
+.serena/
+.claude/
+.opencode/
+opencode.json
+erl_crash.dump
+/tmp/

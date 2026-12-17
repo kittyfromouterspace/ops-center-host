@@ -1,0 +1,4 @@
+# Intentional exceptions for the Confidentiality gate step
+# (OpsCenter.Runtime.QualityGate.Steps.Confidentiality). Format:
+#   ip <address or CIDR>   path <glob>   home <name>
+path .tool-versions   # four-part Erlang/OTP version strings, not addresses

@@ -1,0 +1,3 @@
+# Reviewed gitleaks fingerprints (rotated / decommissioned / synthetic).
+# Format: one fingerprint per line, from `scripts/quality.sh secret_scan_history`.
+# A live credential never goes here — rotate it, then record the rotation.
