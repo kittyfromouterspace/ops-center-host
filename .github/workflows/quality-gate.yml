@@ -43,3 +43,6 @@ jobs:
         run: scripts/quality.sh gate
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          # Private identifier denylist for the confidentiality step (matched
+          # text is never printed). Empty on fork PRs, where that step fails.
+          OPS_CENTER_DENYLIST: ${{ secrets.OPS_CENTER_DENYLIST }}
