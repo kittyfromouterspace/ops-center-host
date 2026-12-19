@@ -460,7 +460,32 @@ defmodule Fusebox.PrivHelperTest do
                ]
     end
 
+    # Fusebox.VM.Instance.tap_name/1 and cluster_tap_name/1 hash a long VM
+    # name to "t-<4>-<6>" / "c-<4>-<6>" with Integer.to_string(36), which
+    # emits UPPERCASE letters. A control-plane VM is always long
+    # ("ops-center-<12 hex>"), so the helper must accept exactly these names.
+    test "the agent's hashed tap names for long VM names are accepted", ctx do
+      assert argv!(ctx, ["tap-add", "t-ops--1BD4HB", "firecracker"]) ==
+               ["ip", "tuntap", "add", "dev", "t-ops--1BD4HB", "mode", "tap", "user", "firecracker"]
+
+      assert argv!(ctx, ["tap-add", "c-ops--1BD4HB"]) ==
+               ["ip", "tuntap", "add", "dev", "c-ops--1BD4HB", "mode", "tap"]
+
+      assert argv!(ctx, ["link-master", "c-ops--1BD4HB", "br-ops-center"]) ==
+               ["ip", "link", "set", "c-ops--1BD4HB", "master", "br-ops-center"]
+
+      for vm <- ["ops-center-80cfd3c5b949", "build-agent-0123456789ab", "pool-base-1234567"],
+          prefix <- ["t-", "c-"] do
+        hash = vm |> :erlang.phash2() |> Integer.to_string(36) |> String.slice(0, 6)
+        name = "#{prefix}#{String.slice(vm, 0, 4)}-#{hash}"
+        assert argv!(ctx, ["link-up", name]) == ["ip", "link", "set", name, "up"]
+      end
+    end
+
     test "only agent-owned tap names may be touched", ctx do
+      rejected!(ctx, ["tap-del", "c-"])
+      rejected!(ctx, ["tap-del", "C-OPS--1BD4HB"])
+      rejected!(ctx, ["tap-del", "t-ops--1BD4HB0000"])
       rejected!(ctx, ["tap-del", "eth0"])
       rejected!(ctx, ["tap-del", "wg0"])
       rejected!(ctx, ["tap-del", "fc-bridge"])
