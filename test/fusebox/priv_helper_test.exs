@@ -484,7 +484,7 @@ defmodule Fusebox.PrivHelperTest do
       assert argv!(ctx, ["link-master", "c-ops--1BD4HB", "br-ops-center"]) ==
                ["ip", "link", "set", "c-ops--1BD4HB", "master", "br-ops-center"]
 
-      for vm <- ["ops-center-80cfd3c5b949", "build-agent-0123456789ab", "pool-base-1234567"],
+      for vm <- ["ops-center-0123456789ab", "build-agent-0123456789ab", "pool-base-1234567"],
           prefix <- ["t-", "c-"] do
         hash = vm |> :erlang.phash2() |> Integer.to_string(36) |> String.slice(0, 6)
         name = "#{prefix}#{String.slice(vm, 0, 4)}-#{hash}"
