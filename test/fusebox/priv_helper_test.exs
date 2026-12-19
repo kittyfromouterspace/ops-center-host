@@ -466,7 +466,17 @@ defmodule Fusebox.PrivHelperTest do
     # ("ops-center-<12 hex>"), so the helper must accept exactly these names.
     test "the agent's hashed tap names for long VM names are accepted", ctx do
       assert argv!(ctx, ["tap-add", "t-ops--1BD4HB", "firecracker"]) ==
-               ["ip", "tuntap", "add", "dev", "t-ops--1BD4HB", "mode", "tap", "user", "firecracker"]
+               [
+                 "ip",
+                 "tuntap",
+                 "add",
+                 "dev",
+                 "t-ops--1BD4HB",
+                 "mode",
+                 "tap",
+                 "user",
+                 "firecracker"
+               ]
 
       assert argv!(ctx, ["tap-add", "c-ops--1BD4HB"]) ==
                ["ip", "tuntap", "add", "dev", "c-ops--1BD4HB", "mode", "tap"]

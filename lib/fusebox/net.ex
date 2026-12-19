@@ -42,6 +42,11 @@ defmodule Fusebox.Net do
   nothing if it is left unset.
   """
   @spec ops_center_domain() :: String.t()
-  def ops_center_domain,
-    do: Application.get_env(:fusebox, :ops_center_domain, "ops-center.example.com")
+  def ops_center_domain do
+    # runtime.exs always sets the key, so "unset" arrives as nil or "".
+    case Application.get_env(:fusebox, :ops_center_domain) do
+      domain when domain in [nil, ""] -> "ops-center.example.com"
+      domain -> domain
+    end
+  end
 end
