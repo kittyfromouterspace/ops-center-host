@@ -17,9 +17,9 @@ defmodule Fusebox.ControlPlaneTest do
   end
 
   setup do
-    {:ok, agent} = Agent.start_link(fn -> %{calls: [], stubs: %{}} end)
-
-    on_exit(fn -> if Process.alive?(agent), do: Agent.stop(agent) end)
+    # Stopped by ExUnit itself: an on_exit that checks alive? and then stops can
+    # lose the race against the exit of the linked test process.
+    agent = start_supervised!({Agent, fn -> %{calls: [], stubs: %{}} end})
 
     %{agent: agent}
   end
