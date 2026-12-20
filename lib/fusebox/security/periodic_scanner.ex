@@ -7,7 +7,7 @@ defmodule Fusebox.Security.PeriodicScanner do
   2. network_scan/0 — parse /proc/net/tcp{,6} for unexpected listeners
   3. file_integrity_scan/1 — SHA-256 hash critical files vs Mnesia baseline
   4. ssh_auth_scan/1 — parse /var/log/auth.log for brute-force detection
-  5. config_drift_scan/1 — compare on-disk config to declared reference
+  5. config_drift_scan/2 — compare on-disk config to declared reference
 
   All scan functions emit SecurityEvent structs to EventBuffer.
   State persisted in Mnesia (FIM baseline, SSH auth offsets).
@@ -61,10 +61,14 @@ defmodule Fusebox.Security.PeriodicScanner do
   # Both are deployed by the `falco` Ansible role, so their declared reference is
   # the repo's own content rather than a snapshot of whatever was live at the last
   # run — drift here means something changed the rules OUTSIDE Ansible.
+  #
+  # The second element is the file name under @declared_state_dir, as the `falco`
+  # Ansible role writes it. Until 2026-12-20 the first three were absolute paths:
+  # the reference was never found, so their drift was never reported (B-5040).
+  # wg0.conf is not listed: it is root-only (0600), so the agent cannot read it.
   @config_drift_paths [
-    {"/etc/nftables.conf", "/etc/nftables.conf"},
-    {"/etc/ssh/sshd_config", "/etc/ssh/sshd_config"},
-    {"/etc/wireguard/wg0.conf", "/etc/wireguard/wg0.conf"},
+    {"/etc/nftables.conf", "nftables.conf"},
+    {"/etc/ssh/sshd_config", "sshd_config"},
     {"/etc/falco/falco_rules.yaml", "falco_rules.yaml"},
     {"/etc/falco/rules.d/firecracker-host.yaml", "falco-firecracker-host.yaml"}
   ]
@@ -557,10 +561,13 @@ defmodule Fusebox.Security.PeriodicScanner do
 
   # ── Config Drift Scan ───────────────────────────────────────────────
 
-  def config_drift_scan do
-    @config_drift_paths
+  @doc false
+  def config_drift_paths, do: @config_drift_paths
+
+  def config_drift_scan(paths \\ @config_drift_paths, declared_dir \\ @declared_state_dir) do
+    paths
     |> Enum.flat_map(fn {live_path, declared_name} ->
-      declared_path = Path.join(@declared_state_dir, declared_name)
+      declared_path = Path.join(declared_dir, declared_name)
 
       case {File.read(live_path), File.read(declared_path)} do
         {{:ok, live}, {:ok, declared}} ->
@@ -580,7 +587,7 @@ defmodule Fusebox.Security.PeriodicScanner do
             ]
           end
 
-        {{:error, _}, {:ok, _}} ->
+        {{:error, :enoent}, {:ok, _}} ->
           [
             %Event{
               source: :config_drift,
@@ -592,6 +599,11 @@ defmodule Fusebox.Security.PeriodicScanner do
               metadata: %{"path" => live_path, "action" => "missing"}
             }
           ]
+
+        {{:error, reason}, {:ok, _}} ->
+          # Present but unreadable: that is no evidence of drift.
+          Logger.debug("PeriodicScanner: cannot read #{live_path}: #{inspect(reason)}")
+          []
 
         _ ->
           []

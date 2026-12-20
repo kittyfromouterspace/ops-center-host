@@ -176,5 +176,38 @@ defmodule Fusebox.Security.PeriodicScannerTest do
       events = PeriodicScanner.config_drift_scan()
       assert is_list(events)
     end
+
+    # B-5040: these two were absolute paths, so the reference Ansible writes to
+    # declared_state/<name> was never found and drift was never reported.
+    test "every built-in reference is a plain file name under declared_state" do
+      scanned = PeriodicScanner.config_drift_paths()
+      assert Enum.all?(scanned, fn {_live, name} -> Path.basename(name) == name end)
+      assert {"/etc/nftables.conf", "nftables.conf"} in scanned
+      assert {"/etc/ssh/sshd_config", "sshd_config"} in scanned
+    end
+
+    @tag :tmp_dir
+    test "reports a changed and a deleted file, not an identical or unreadable one", %{
+      tmp_dir: dir
+    } do
+      declared = Path.join(dir, "declared")
+      File.mkdir_p!(declared)
+
+      for name <- ~w(same changed deleted unreadable),
+          do: File.write!(Path.join(declared, name), "a")
+
+      File.write!(Path.join(dir, "same"), "a")
+      File.write!(Path.join(dir, "changed"), "b")
+      # Reading a directory fails with :eisdir, for every user including root.
+      File.mkdir_p!(Path.join(dir, "unreadable"))
+
+      paths = for name <- ~w(same changed deleted unreadable), do: {Path.join(dir, name), name}
+      events = PeriodicScanner.config_drift_scan(paths, declared)
+
+      assert Enum.map(events, & &1.message) == [
+               "Config drift: #{Path.join(dir, "changed")} differs from declared state",
+               "Config missing: #{Path.join(dir, "deleted")}"
+             ]
+    end
   end
 end
