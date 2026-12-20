@@ -42,7 +42,10 @@ DEFAULTS = {
     # chown-path targets: strictly inside one of these (None = data_root
     # plus the bare-metal release staging directory).
     "chown_roots": None,
-    "tap_pattern": r"^(tap-|cl-|t-)[a-z0-9_.-]{1,12}$",
+    # Must accept every name Fusebox.VM.Instance generates: "tap-<vm>" /
+    # "cl-<vm>" for short VM names, and for long ones the hashed "t-<4>-<6>" /
+    # "c-<4>-<6>" whose base-36 hash (Integer.to_string/2) is UPPERCASE.
+    "tap_pattern": r"^(tap-|cl-|t-|c-)[A-Za-z0-9_.-]{1,12}$",
     "bridge_pattern": r"^(fc-bridge|br-[a-z0-9-]{1,12})$",
 }
 

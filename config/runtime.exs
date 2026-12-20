@@ -114,6 +114,20 @@ config :fusebox,
     |> Enum.map(&String.to_integer(String.trim(&1))),
   # Topology: all optional, no built-in addresses.
   control_plane_vm_ip: System.get_env("FUSEBOX_CONTROL_PLANE_VM_IP"),
+  # Public domain of the control plane (Fusebox.Net.ops_center_domain/0: the
+  # HAProxy ops_center route, the guest /etc/hosts hairpin, the edge probe).
+  # Defaults to the host of OPS_CENTER_URL, which every install already sets.
+  ops_center_domain:
+    (case System.get_env("FUSEBOX_OPS_CENTER_DOMAIN") do
+       v when v in [nil, ""] ->
+         case System.get_env("OPS_CENTER_URL") do
+           u when u in [nil, ""] -> nil
+           u -> URI.parse(u).host
+         end
+
+       v ->
+         v
+     end),
   build_agent_node:
     (case System.get_env("FUSEBOX_BUILD_AGENT_NODE") do
        v when v in [nil, ""] -> nil

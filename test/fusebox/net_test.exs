@@ -1,7 +1,35 @@
 defmodule Fusebox.NetTest do
-  use ExUnit.Case, async: true
+  use ExUnit.Case, async: false
 
   alias Fusebox.Net
+
+  describe "ops_center_domain/0" do
+    setup do
+      original = Application.fetch_env(:fusebox, :ops_center_domain)
+
+      on_exit(fn ->
+        case original do
+          {:ok, v} -> Application.put_env(:fusebox, :ops_center_domain, v)
+          :error -> Application.delete_env(:fusebox, :ops_center_domain)
+        end
+      end)
+    end
+
+    test "returns the configured domain" do
+      Application.put_env(:fusebox, :ops_center_domain, "ops.example.net")
+      assert Net.ops_center_domain() == "ops.example.net"
+    end
+
+    # runtime.exs sets the key from FUSEBOX_OPS_CENTER_DOMAIN / OPS_CENTER_URL,
+    # so an unset environment arrives as an explicit nil or "", not as a
+    # missing key; both must still mean "unset".
+    test "nil or empty falls back to the placeholder, never to nil" do
+      for unset <- [nil, ""] do
+        Application.put_env(:fusebox, :ops_center_domain, unset)
+        assert Net.ops_center_domain() == "ops-center.example.com"
+      end
+    end
+  end
 
   describe "fleet MTU derivation (B-655)" do
     test "primary_mtu equals the WireGuard tunnel MTU (eth0 rides wg0 directly)" do
