@@ -471,6 +471,7 @@ defmodule Fusebox.ControlPlane do
          :ok <- File.mkdir_p(staging_dir),
          :ok <- Fusebox.FS.extract_tarball(tarball, staging_dir, strip_components: 1),
          :ok <- Fusebox.FS.chown(staging_dir, slug, slug),
+         :ok <- smoke_test_release(slug, staging_dir),
          :ok <- atomic_swap(install_dir, staging_dir, prev_dir),
          :ok <- write_deployed_hash(slug, artifact_hash),
          :ok <- Fusebox.Systemd.action(:restart, slug) do
@@ -485,6 +486,59 @@ defmodule Fusebox.ControlPlane do
 
         File.rm_rf(staging_dir)
         {:error, reason}
+    end
+  end
+
+  # A bare-metal release replaces the host agent on every listed host. One that
+  # cannot start (a musl build on a host without the matching musl libraries
+  # fails with "Error relocating beam.smp") would restart-loop on all of them at
+  # once, and the unit's integrity check only looks at file headers. So the new
+  # release, still in staging, must boot in `eval` mode, load every module (and
+  # with them every NIF) and load crypto before it is swapped in.
+  @smoke_marker "FUSEBOX_RELEASE_SMOKE_OK"
+  @smoke_timeout_s 90
+
+  @doc false
+  def smoke_marker, do: @smoke_marker
+
+  @doc false
+  def smoke_env, do: [{"RELEASE_DISTRIBUTION", "none"}, {"RELEASE_COOKIE", "release-smoke-test"}]
+
+  @doc false
+  def smoke_eval_code do
+    """
+    bad = for {m, _, _} <- :code.all_available(), r = :code.ensure_loaded(List.to_atom(m)), match?({:error, e} when e in [:on_load_failure, :badfile], r), do: m
+    _ = :crypto.info_lib()
+    if bad == [], do: IO.puts("#{@smoke_marker}"), else: (IO.puts("modules failed to load: " <> inspect(bad)); System.halt(1))
+    """
+  end
+
+  @doc false
+  @spec smoke_test_release(slug(), Path.t()) :: :ok | {:error, term()}
+  def smoke_test_release(slug, release_dir) do
+    bin = Path.join([release_dir, "bin", slug])
+
+    if File.regular?(bin) do
+      {output, status} =
+        System.cmd("timeout", [to_string(@smoke_timeout_s), bin, "eval", smoke_eval_code()],
+          env: smoke_env(),
+          cd: release_dir,
+          stderr_to_stdout: true
+        )
+
+      if status == 0 and String.contains?(output, @smoke_marker) do
+        :ok
+      else
+        tail = output |> String.split("\n") |> Enum.take(-15) |> Enum.join("\n")
+
+        Logger.error(
+          "smoke_test_release: #{slug} release does not start (exit #{status}): #{tail}"
+        )
+
+        {:error, {:release_smoke_failed, status, tail}}
+      end
+    else
+      {:error, {:release_smoke_failed, :no_start_script, bin}}
     end
   end
 
