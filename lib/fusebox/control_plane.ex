@@ -475,8 +475,9 @@ defmodule Fusebox.ControlPlane do
          :ok <- atomic_swap(install_dir, staging_dir, prev_dir),
          :ok <- write_deployed_hash(slug, artifact_hash),
          :ok <- Fusebox.Systemd.action(:restart, slug) do
-      # Clean up the staging base; leave prev_dir for rollback.
-      File.rm_rf(@staging_base)
+      # Remove this deploy's staging dir (now empty after the rename); the base
+      # belongs to the fusebox role. Leave prev_dir for rollback.
+      clean_staging(staging_dir)
       :ok
     else
       {:error, reason} ->
@@ -540,6 +541,13 @@ defmodule Fusebox.ControlPlane do
     else
       {:error, {:release_smoke_failed, :no_start_script, bin}}
     end
+  end
+
+  @doc false
+  @spec clean_staging(Path.t()) :: :ok
+  def clean_staging(staging_dir) do
+    _ = File.rm_rf(staging_dir)
+    :ok
   end
 
   # B-235 #3: the bare-metal release tarball is content-addressed — its name IS
