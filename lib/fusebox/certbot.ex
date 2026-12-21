@@ -80,7 +80,7 @@ defmodule Fusebox.Certbot do
   @spec issue(String.t(), keyword()) :: :ok | {:error, term()}
   def issue(domain, opts \\ []) when is_binary(domain) do
     with {:ok, d} <- validate(domain),
-         {:ok, _certbot} <- available?() do
+         {:ok, _certbot} <- available?(opts) do
       port = Keyword.get(opts, :http01_port, @default_http01_port)
       email = Keyword.get(opts, :email, @default_acme_email)
 
@@ -137,10 +137,10 @@ defmodule Fusebox.Certbot do
   bug hid for as long as it did because a broken transport reported itself as a
   generic error; the replacement should not repeat that.
   """
-  @spec available?() :: {:ok, String.t()} | {:error, term()}
-  def available? do
+  @spec available?(keyword()) :: {:ok, String.t()} | {:error, term()}
+  def available?(opts \\ []) do
     with :ok <- ensure_certbot(),
-         :ok <- ensure_sudo() do
+         :ok <- ensure_sudo(opts) do
       {:ok, @certbot}
     end
   end
@@ -190,6 +190,16 @@ defmodule Fusebox.Certbot do
     ]
   end
 
+  @doc false
+  # Public only so a test can assert the probe asks about the same command
+  # issue/2 runs: the sudo rule pins --email and --http-01-port, so probing the
+  # placeholders fails on every install that set real ones.
+  def probe_args(opts) do
+    port = Keyword.get(opts, :http01_port, @default_http01_port)
+    email = Keyword.get(opts, :email, @default_acme_email)
+    ["-n", "-l" | issue_args("probe.invalid", port, email)]
+  end
+
   defp ensure_certbot do
     if File.exists?(@certbot), do: :ok, else: {:error, {:certbot_missing, @certbot}}
   end
@@ -198,10 +208,8 @@ defmodule Fusebox.Certbot do
   # no password. `-n` guarantees it never blocks on a prompt. The probe uses the
   # issue argv with a placeholder name so it tests the REAL grant, wildcard and
   # all, rather than a shape we hope matches it.
-  defp ensure_sudo do
-    args = ["-n", "-l" | issue_args("probe.invalid", @default_http01_port, @default_acme_email)]
-
-    case System.cmd("sudo", args, stderr_to_stdout: true) do
+  defp ensure_sudo(opts) do
+    case System.cmd("sudo", probe_args(opts), stderr_to_stdout: true) do
       {_, 0} -> :ok
       {output, _} -> {:error, {:sudo_denied, String.trim(output)}}
     end

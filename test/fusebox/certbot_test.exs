@@ -75,4 +75,18 @@ defmodule Fusebox.CertbotTest do
       assert Enum.at(args, -2) == "-d"
     end
   end
+
+  describe "probe_args/1" do
+    # The sudo rule pins --email and --http-01-port, so the preflight must ask
+    # about exactly the command issue/2 will run, not the placeholders.
+    test "probes the email and port the issue will use" do
+      args = Certbot.probe_args(email: "certs@example.net", http01_port: 9999)
+      assert args == ["-n", "-l" | Certbot.issue_args("probe.invalid", 9999, "certs@example.net")]
+    end
+
+    test "falls back to the placeholders without options" do
+      assert Certbot.probe_args([]) ==
+               ["-n", "-l" | Certbot.issue_args("probe.invalid", 8888, "admin@example.com")]
+    end
+  end
 end
