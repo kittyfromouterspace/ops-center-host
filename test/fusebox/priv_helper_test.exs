@@ -34,7 +34,8 @@ defmodule Fusebox.PrivHelperTest do
       "firecracker_bin" => "/usr/bin/firecracker",
       "vmm_user" => "firecracker",
       "vmm_group" => "fusebox",
-      "require_mounted" => false
+      "require_mounted" => false,
+      "dns_subnets" => ["172.20.1.0/24", "172.20.2.0/24"]
     }
 
     cfg_path = Path.join(base, "priv.json")
@@ -504,6 +505,71 @@ defmodule Fusebox.PrivHelperTest do
       rejected!(ctx, ["link-mtu", "cl-vm-a", "99999"])
       rejected!(ctx, ["fdb-replace", "zz", "cl-vm-a"])
       rejected!(ctx, ["link-master", "tap-vm-a", "fc-bridge type vxlan"])
+    end
+  end
+
+  # B-5119: the agent keeps <project>.internal pointed at running VMs through
+  # unbound's control socket. The helper is what keeps that from becoming a
+  # way to point any name anywhere.
+  describe "internal DNS" do
+    @ctl ["unbound-control", "-s", "/run/unbound.ctl"]
+
+    test "list, add and clear run one fixed unbound-control call", ctx do
+      assert argv!(ctx, ["dns-list"]) == @ctl ++ ["list_local_data"]
+
+      assert argv!(ctx, ["dns-add", "ops-center-agent.internal", "172.20.2.44"]) ==
+               @ctl ++ ["local_data", "ops-center-agent.internal. 30 IN A 172.20.2.44"]
+
+      assert argv!(ctx, ["dns-clear", "ops-center-agent.internal"]) ==
+               @ctl ++ ["local_data_remove", "ops-center-agent.internal"]
+    end
+
+    test "the control socket comes from the root-owned config", ctx do
+      cfg = Path.join(ctx.base, "dns.json")
+      File.write!(cfg, Jason.encode!(Map.put(ctx.config, "unbound_control_socket", "/run/u.ctl")))
+      {0, out} = run(ctx, ["dns-list"], cfg: cfg)
+      assert ["unbound-control", "-s", "/run/u.ctl" | _] = Jason.decode!(out)["argv"]
+    end
+
+    test "only single-label .internal names", ctx do
+      for name <- [
+            "example.com",
+            "ops-center.example.com",
+            "a.b.internal",
+            "internal",
+            ".internal",
+            "-x.internal",
+            "x-.internal",
+            "Upper.internal",
+            "under_score.internal",
+            "x.internal.",
+            "x.internal\n",
+            "x.internal extra",
+            "x.internal 30 IN A 1.2.3.4",
+            String.duplicate("a", 64) <> ".internal"
+          ] do
+        rejected!(ctx, ["dns-add", name, "172.20.1.5"])
+        rejected!(ctx, ["dns-clear", name])
+      end
+    end
+
+    test "only addresses inside the configured VM subnets", ctx do
+      for ip <- ["10.0.0.1", "172.20.3.5", "8.8.8.8", "172.20.1", "172.20.1.256", "::1", "x"] do
+        rejected!(ctx, ["dns-add", "app.internal", ip])
+      end
+    end
+
+    test "no subnets configured: every add is refused", ctx do
+      cfg = Path.join(ctx.base, "nodns.json")
+      File.write!(cfg, Jason.encode!(Map.delete(ctx.config, "dns_subnets")))
+      rejected!(ctx, ["dns-add", "app.internal", "172.20.1.5"], cfg: cfg)
+    end
+
+    test "wrong arity is rejected", ctx do
+      rejected!(ctx, ["dns-list", "x"])
+      rejected!(ctx, ["dns-add", "app.internal"])
+      rejected!(ctx, ["dns-add", "app.internal", "172.20.1.5", "172.20.1.6"])
+      rejected!(ctx, ["dns-clear"])
     end
   end
 end

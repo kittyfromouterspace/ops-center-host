@@ -18,6 +18,7 @@ running as root (tests), so it can never widen what sudo grants.
 Standard library only; `python3 -I` ignores the environment and user site.
 """
 
+import ipaddress
 import json
 import os
 import pwd
@@ -47,6 +48,9 @@ DEFAULTS = {
     # "c-<4>-<6>" whose base-36 hash (Integer.to_string/2) is UPPERCASE.
     "tap_pattern": r"^(tap-|cl-|t-|c-)[A-Za-z0-9_.-]{1,12}$",
     "bridge_pattern": r"^(fc-bridge|br-[a-z0-9-]{1,12})$",
+    # dns-add targets: VM subnets only (none configured = every add refused).
+    "dns_subnets": [],
+    "unbound_control_socket": "/run/unbound.ctl",
 }
 
 NAME_RE = re.compile(r"^[a-z0-9][a-z0-9_.-]{0,127}$")
@@ -55,6 +59,10 @@ DS_COMPONENT_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$")
 SNAP_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$")
 USER_RE = re.compile(r"^[a-z_][a-z0-9_-]{0,31}$")
 NUM_OWNER_RE = re.compile(r"^([0-9]{1,10}):([0-9]{1,10})$")
+# One DNS label under .internal: what <project>.internal names look like.
+INTERNAL_NAME_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.internal$")
+# The TTL marks the records the agent owns (Ansible's fixed names use 300).
+INTERNAL_TTL = "30"
 MAC_RE = re.compile(r"^[0-9a-f]{2}(:[0-9a-f]{2}){5}$")
 MODES = {"0600": 0o600, "0640": 0o640, "0644": 0o644, "0700": 0o700, "0750": 0o750, "0755": 0o755}
 SCRATCH_KINDS = ("mount", "env", "verify")
@@ -493,6 +501,52 @@ def cmd_fdb_replace(cfg, args):
     return ["bridge", "fdb", "replace", args[0], "dev", iface(cfg, args[1], "tap"), "master", "static"]
 
 
+def internal_name(name):
+    if not INTERNAL_NAME_RE.fullmatch(name):
+        reject("not a <label>.internal name")
+    return name
+
+
+def vm_address(cfg, ip_s):
+    try:
+        ip = ipaddress.IPv4Address(ip_s)
+    except ValueError:
+        reject("bad IPv4 address")
+    nets = []
+    for net in cfg.get("dns_subnets") or []:
+        try:
+            nets.append(ipaddress.IPv4Network(net))
+        except ValueError:
+            reject("bad dns_subnets entry in config")
+    if not any(ip in net for net in nets):
+        reject("address outside the configured VM subnets")
+    return str(ip)
+
+
+def unbound_control(cfg, *args):
+    sock = cfg.get("unbound_control_socket") or DEFAULTS["unbound_control_socket"]
+    if not sock.startswith("/"):
+        reject("unbound_control_socket must be absolute")
+    return ["unbound-control", "-s", sock] + list(args)
+
+
+def cmd_dns_list(cfg, args):
+    arity(args, 0)
+    return unbound_control(cfg, "list_local_data")
+
+
+def cmd_dns_add(cfg, args):
+    arity(args, 2)
+    name = internal_name(args[0])
+    ip = vm_address(cfg, args[1])
+    return unbound_control(cfg, "local_data", "%s. %s IN A %s" % (name, INTERNAL_TTL, ip))
+
+
+def cmd_dns_clear(cfg, args):
+    arity(args, 1)
+    return unbound_control(cfg, "local_data_remove", internal_name(args[0]))
+
+
 EXEC = {
     "mount": cmd_mount,
     "umount": cmd_umount,
@@ -514,6 +568,9 @@ EXEC = {
     "link-mtu": cmd_link_mtu,
     "bridge-isolate": cmd_bridge_isolate,
     "fdb-replace": cmd_fdb_replace,
+    "dns-list": cmd_dns_list,
+    "dns-add": cmd_dns_add,
+    "dns-clear": cmd_dns_clear,
 }
 
 
@@ -645,6 +702,7 @@ TOOLS = {
     "systemd-run": ["/usr/bin/systemd-run"],
     "ip": ["/usr/sbin/ip", "/usr/bin/ip", "/sbin/ip"],
     "bridge": ["/usr/sbin/bridge", "/usr/bin/bridge", "/sbin/bridge"],
+    "unbound-control": ["/usr/sbin/unbound-control", "/usr/bin/unbound-control"],
 }
 
 

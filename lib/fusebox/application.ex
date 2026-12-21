@@ -143,6 +143,11 @@ defmodule Fusebox.Application do
         # (`:backend_repoint_enabled`); self-gates + skips non-HAProxy hosts.
         Fusebox.BackendRepointer,
 
+        # B-5119: keep <project>.internal in this host's guest resolver pointed
+        # at each project's running VMs (unbound control socket via the
+        # privileged helper). Self-gates: no socket, no helper → no-op.
+        Fusebox.InternalDns,
+
         # B-087 Phase 2: sole-writer authoring of the tenant backends listed in
         # `:fusebox_authored_backends` (default [] → no-op, ships dark). For each
         # configured slug, re-authors be_<slug> from cluster ground truth so the

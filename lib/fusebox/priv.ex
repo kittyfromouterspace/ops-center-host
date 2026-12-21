@@ -23,7 +23,7 @@ defmodule Fusebox.Priv do
   @verbs ~w(mount umount umount-lazy chown-tree chown-path apk dd-zvol
             zfs-create-zvol zfs-clone zfs-snapshot zfs-destroy zfs-send-estimate
             vm-start tap-add tap-del link-up link-master link-mtu bridge-isolate
-            fdb-replace mkdir-in install-file chown-in)
+            fdb-replace mkdir-in install-file chown-in dns-list dns-add dns-clear)
 
   @type mode :: :helper | :direct
 
@@ -160,6 +160,11 @@ defmodule Fusebox.Priv do
 
   defp direct("fdb-replace", [mac, tap]),
     do: [["bridge", "fdb", "replace", mac, "dev", tap, "master", "static"]]
+
+  # B-5119: no direct-sudo rules exist for unbound-control; internal DNS
+  # needs the helper (Fusebox.InternalDns stays off in :direct mode).
+  defp direct("dns-" <> _ = verb, _args),
+    do: raise(ArgumentError, "#{verb} is available only through the privileged helper")
 
   defp direct("mkdir-in", [mnt, rel | _]), do: [["mkdir", "-p", Path.join(mnt, rel)]]
 
