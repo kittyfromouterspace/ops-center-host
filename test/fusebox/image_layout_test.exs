@@ -80,4 +80,17 @@ defmodule Fusebox.ImageLayoutTest do
     cmd_skip = VM.generic_restart_cmd("myapp", false)
     refute cmd_skip =~ "/opt/app/bin/migrate >"
   end
+
+  test "generic restart: a failed migration stops the start before the daemon" do
+    cmd = VM.generic_restart_cmd("myapp", true)
+    [_, after_migrate] = String.split(cmd, "if ! run_as sh /opt/app/bin/migrate", parts: 2)
+    [failure_branch | _] = String.split(after_migrate, "fi; ", parts: 2)
+
+    assert failure_branch =~ "migrate failed"
+    assert failure_branch =~ "exit 1"
+
+    {migrate_at, _} = :binary.match(cmd, "/opt/app/bin/migrate")
+    {daemon_at, _} = :binary.match(cmd, "/opt/app/bin/myapp daemon")
+    assert migrate_at < daemon_at
+  end
 end

@@ -1246,10 +1246,13 @@ defmodule Fusebox.VM do
   def generic_restart_cmd(release_name, run_migrations?) do
     migrate =
       if run_migrations? do
+        # A failed migration stops the start (like prestart): new code must
+        # not run against a schema it was not written for. The tail lands
+        # in last_swap_error. (BEAM path: unchanged, see restart_app.)
         "if [ -f /opt/app/bin/migrate ]; then " <>
           "  if ! run_as sh /opt/app/bin/migrate > \"$RELEASE_TMP\"/migrate.log 2>&1; then " <>
           "    echo 'fusebox: migrate failed — tail of $RELEASE_TMP/migrate.log:' >&2; " <>
-          "    tail -n 40 \"$RELEASE_TMP\"/migrate.log >&2 2>/dev/null; " <>
+          "    tail -n 40 \"$RELEASE_TMP\"/migrate.log >&2 2>/dev/null; exit 1; " <>
           "  fi; " <>
           "fi; "
       else
