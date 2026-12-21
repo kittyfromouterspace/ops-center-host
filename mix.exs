@@ -1,7 +1,7 @@
 defmodule Fusebox.MixProject do
   use Mix.Project
 
-  @version "1.1.6"
+  @version "1.1.8"
 
   def project do
     [
