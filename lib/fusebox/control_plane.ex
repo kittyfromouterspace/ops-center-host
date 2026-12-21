@@ -502,8 +502,21 @@ defmodule Fusebox.ControlPlane do
   @doc false
   def smoke_marker, do: @smoke_marker
 
+  # Variables the running release's start script and ERTS export into the
+  # agent's environment. The staged release's start script keeps an inherited
+  # RELEASE_VSN instead of reading its own, and then looks for its boot files
+  # under the running version, so they are all unset for the smoke run.
+  @release_env_vars ~w(BINDIR EMU PROGNAME ROOTDIR)
+
   @doc false
-  def smoke_env, do: [{"RELEASE_DISTRIBUTION", "none"}, {"RELEASE_COOKIE", "release-smoke-test"}]
+  def smoke_env do
+    inherited =
+      for {name, _} <- System.get_env(),
+          String.starts_with?(name, "RELEASE_") or name in @release_env_vars,
+          do: {name, nil}
+
+    inherited ++ [{"RELEASE_DISTRIBUTION", "none"}, {"RELEASE_COOKIE", "release-smoke-test"}]
+  end
 
   @doc false
   def smoke_eval_code do
