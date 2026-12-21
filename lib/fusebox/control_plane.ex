@@ -794,7 +794,11 @@ defmodule Fusebox.ControlPlane do
            timed_step(:stop_others, ctx, fn ->
              maybe_stop_other_vms(adapter, slug, new_vm_name, opts)
            end),
-         :ok <- timed_step(:write_env, ctx, fn -> adapter.write_env(slug, opts) end),
+         :ok <-
+           timed_step(:write_env, ctx, fn ->
+             keep_env_before_start(slug, artifact_hash, opts)
+             adapter.write_env(slug, opts)
+           end),
          {:ok, _} <-
            timed_step(:inject_image, ctx, fn ->
              adapter.inject_image(slug, artifact_hash, artifact_path, opts)
@@ -1065,8 +1069,91 @@ defmodule Fusebox.ControlPlane do
     # repoint to the live (new) web VM from kernel truth immediately. No-op
     # unless enabled.
     if outcome == :ok, do: maybe_nudge_backend_repoint(slug)
+    if outcome == :ok, do: settle_env_after_stop(slug, artifact_hash, opts)
 
     result
+  end
+
+  # A start writes the incoming version's env before the VM boots. When
+  # OpsCenter rolls that swap back it only stops the new VM, so the file kept
+  # naming the failed version: the control-plane watchdog booted it after a
+  # host reboot, and the heartbeat reported the surviving VM with the new
+  # CONFIG_HASH. So a start keeps the env it replaces (same mode, next to it),
+  # and stopping that version puts it back while the VM it names still runs.
+  # Best effort: neither step ever fails a start or a stop.
+  defp keep_env_before_start(slug, artifact_hash, opts) do
+    with content when is_binary(content) <- Keyword.get(opts, :env_content),
+         path = env_file_path(slug, opts),
+         {:ok, current} <- File.read(path),
+         running when is_binary(running) and running != artifact_hash <-
+           env_artifact_hash(current) do
+      case Fusebox.SecureFile.write(env_backup_path(path, artifact_hash), current) do
+        :ok ->
+          :ok
+
+        {:error, reason} ->
+          Logger.warning("could not keep the env replaced by this start",
+            slug: slug,
+            reason: inspect(reason)
+          )
+      end
+    end
+
+    :ok
+  end
+
+  defp settle_env_after_stop(slug, artifact_hash, opts) do
+    path =
+      Keyword.get(opts, :env_file) ||
+        Fusebox.HeartbeatPump.env_file_path(slug, placement_of(opts))
+
+    backup = env_backup_path(path, artifact_hash)
+
+    with {:ok, previous} <- File.read(backup) do
+      with {:ok, current} <- File.read(path),
+           ^artifact_hash <- env_artifact_hash(current),
+           previous_hash when is_binary(previous_hash) <- env_artifact_hash(previous),
+           true <- named_vm_running?(vm_name(slug, previous_hash, placement_of(opts)), opts),
+           :ok <- Fusebox.SecureFile.write(path, previous) do
+        Logger.warning(
+          "stopped #{short(artifact_hash)} while #{short(previous_hash)} still runs: rolled-back start, " <>
+            "env file restored to the running version",
+          slug: slug,
+          path: path
+        )
+      end
+
+      _ = File.rm(backup)
+    end
+
+    :ok
+  end
+
+  defp env_backup_path(path, artifact_hash),
+    do: "#{path}.before-#{String.slice(artifact_hash, 0, 12)}"
+
+  defp env_artifact_hash(content) do
+    case Regex.run(~r/^ARTIFACT_HASH=["']?([0-9a-f]{64})/m, content) do
+      [_, hash] -> hash
+      _ -> nil
+    end
+  end
+
+  # Fail-safe: any doubt means "not running", so the env is left as it is.
+  defp named_vm_running?(name, opts) do
+    case Keyword.get(opts, :vm_running?) do
+      fun when is_function(fun, 1) ->
+        fun.(name)
+
+      _ ->
+        node()
+        |> Fusebox.VMRegistry.list_on_node()
+        |> Enum.any?(fn vm ->
+          to_string(vm[:name] || "") == name and vm[:status] == :running
+        end)
+    end
+  rescue
+    _ -> false
   end
 
   # B-1057: confirm the reap TOOK before reporting it did.
