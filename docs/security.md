@@ -109,6 +109,7 @@ anything runs.
 | `dd-zvol`, `zfs-*` | datasets and zvols strictly below the configured prefixes; fixed flags per operation |
 | `vm-start` | `systemd-run` with a fixed unit prefix, slice and description, an allowlist of properties (no `Exec*`, `User` only the VMM user, writable paths only below the instance directory), the pinned VMM binary and allowlisted VMM flags (no `--no-seccomp`, no custom seccomp filter) |
 | `tap-add`, `tap-del`, `link-*`, `bridge-isolate`, `fdb-replace` | only agent-owned tap names (`tap-*`, `cl-*`, `t-*`) and configured bridge names |
+| `dns-list`, `dns-add`, `dns-clear` | `unbound-control` on the configured control socket: list local data; add or remove a TTL-30 A record for a single-label `<label>.internal` name, pointing only at an address inside the configured `dns_subnets` (none configured: every add is refused). Used by `Fusebox.InternalDns` to keep `<project>.internal` on the running VMs |
 
 `--dry-run` prints the argv and runs nothing. `--config` is honoured only
 with `--dry-run` or when not running as root, so it cannot widen a sudo

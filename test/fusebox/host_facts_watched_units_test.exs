@@ -16,6 +16,7 @@ defmodule Fusebox.HostFactsWatchedUnitsTest do
   @built_in ~w(
     haproxy.service pgbouncer.service fusebox.service
     patroni.service pg-replica-proxy.service victorialogs.service
+    unbound.service
   )
 
   describe "watched_units/1 precedence" do

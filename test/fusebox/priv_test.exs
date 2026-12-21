@@ -24,6 +24,16 @@ defmodule Fusebox.PrivTest do
       assert_raise ArgumentError, fn -> Priv.sudo_argvs("sh", ["-c", "id"], mode: :helper) end
     end
 
+    test "B-5119: the internal DNS verbs reach the helper" do
+      assert Priv.sudo_argvs("dns-add", ["app.internal", "172.20.1.5"], mode: :helper) ==
+               [["-n", @helper, "dns-add", "app.internal", "172.20.1.5"]]
+
+      assert [["-n", @helper, "dns-list"]] = Priv.sudo_argvs("dns-list", [], mode: :helper)
+
+      assert [["-n", @helper, "dns-clear", "app.internal"]] =
+               Priv.sudo_argvs("dns-clear", ["app.internal"], mode: :helper)
+    end
+
     test "helper mode is the default" do
       assert Priv.mode() == :helper
     end

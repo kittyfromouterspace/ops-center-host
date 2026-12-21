@@ -45,6 +45,10 @@ config :fusebox,
   priv_helper:
     if(System.get_env("FUSEBOX_PRIV_HELPER") in ["off", "false", "0"], do: :direct, else: :helper),
   priv_helper_path: System.get_env("FUSEBOX_PRIV_HELPER_PATH") || "/usr/local/sbin/fusebox-priv",
+  # B-5119: <project>.internal names in the host's unbound (needs the helper
+  # and the control socket the control plane's `unbound` role creates).
+  internal_dns_enabled: System.get_env("FUSEBOX_INTERNAL_DNS") not in ["off", "false", "0"],
+  internal_dns_socket: System.get_env("FUSEBOX_INTERNAL_DNS_SOCKET") || "/run/unbound.ctl",
   # Host outbound-connection check (docs/security.md). Lists are comma-separated.
   outbound_check:
     [

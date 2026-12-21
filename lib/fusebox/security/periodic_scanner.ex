@@ -45,8 +45,15 @@ defmodule Fusebox.Security.PeriodicScanner do
     "/etc/sudoers",
     "/etc/nftables.conf",
     "/etc/fusebox/env",
-    "/etc/wireguard/wg0.conf"
+    "/etc/wireguard/wg0.conf",
+    # B-5119: the guest resolver's config (Ansible role `unbound`). A hand
+    # edit changes what every VM on the host resolves with.
+    "/etc/unbound/unbound.conf",
+    "/etc/systemd/system/unbound.service.d/restart.conf"
   ]
+
+  @doc false
+  def fim_paths, do: @fim_paths
 
   # B-851: the two Falco RULE files are watched here too.
   #
@@ -224,7 +231,8 @@ defmodule Fusebox.Security.PeriodicScanner do
   # `:host_ssh_port`, site-specific extras from `:expected_listener_ports_extra`.
   @expected_listener_ports MapSet.new(
                              [
-                               # systemd-resolved: loopback stubs + the fc-bridge resolver for guests
+                               # systemd-resolved loopback stubs (the host's own lookups) and
+                               # unbound on the fc-bridge gateway for guests (B-5119)
                                53,
                                # haproxy edge
                                80,
