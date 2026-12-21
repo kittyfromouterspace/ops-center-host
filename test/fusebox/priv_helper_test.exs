@@ -554,7 +554,7 @@ defmodule Fusebox.PrivHelperTest do
     end
 
     test "only addresses inside the configured VM subnets", ctx do
-      for ip <- ["10.0.0.1", "172.20.3.5", "8.8.8.8", "172.20.1", "172.20.1.256", "::1", "x"] do
+      for ip <- ["10.0.0.1", "172.20.3.5", "192.0.2.1", "172.20.1", "172.20.1.256", "::1", "x"] do
         rejected!(ctx, ["dns-add", "app.internal", ip])
       end
     end

@@ -833,7 +833,11 @@ defmodule Fusebox.HostFacts do
     "fusebox.service",
     "patroni.service",
     "pg-replica-proxy.service",
-    "victorialogs.service"
+    "victorialogs.service",
+    # B-5119: the guest resolver. In the fallback so its state is reported
+    # even while the control plane is unreachable, when a dead resolver would
+    # otherwise go unnoticed.
+    "unbound.service"
   ]
 
   @doc """
@@ -863,7 +867,7 @@ defmodule Fusebox.HostFacts do
   distinction was real in the type system and meaningless in practice.
 
   "Watch none of the core units" is not a thing anyone wants to express: the
-  built-in set is the six units whose loss cuts VMs off the control plane or the
+  built-in set is the seven units whose loss cuts VMs off the control plane or the
   database path. To stop watching one, remove its `ManagedService` row and it
   simply stops being in the declared list — it is the `@default_watched_units`
   floor that is never worth dropping below.
