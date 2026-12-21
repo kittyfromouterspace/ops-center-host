@@ -545,7 +545,7 @@ defmodule Fusebox.PrivHelperTest do
             "x.internal.",
             "x.internal\n",
             "x.internal extra",
-            "x.internal 30 IN A 1.2.3.4",
+            "x.internal 30 IN A 172.20.1.4",
             String.duplicate("a", 64) <> ".internal"
           ] do
         rejected!(ctx, ["dns-add", name, "172.20.1.5"])
