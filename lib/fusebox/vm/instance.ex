@@ -240,10 +240,10 @@ defmodule Fusebox.VM.Instance do
 
   @doc false
   # The bundle is only needed until it is written into the rootfs.
-  def forget_secrets(%__MODULE__{opts: opts} = state) when is_list(opts),
+  def drop_secrets(%__MODULE__{opts: opts} = state) when is_list(opts),
     do: %{state | opts: Keyword.drop(opts, [:bundle_map, :env_content, :boot_token])}
 
-  def forget_secrets(state), do: state
+  def drop_secrets(state), do: state
 
   @impl true
   def init(opts) do
@@ -392,7 +392,7 @@ defmodule Fusebox.VM.Instance do
 
     # B-5166: the bundle is in the rootfs now; nothing else here reads it, so
     # this process stops holding the project's secrets for the VM's lifetime.
-    state = forget_secrets(state)
+    state = drop_secrets(state)
 
     serial_log = Path.join(instance_dir, "serial.log")
     kernel_path = kernel_path()

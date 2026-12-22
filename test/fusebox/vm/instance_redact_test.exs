@@ -24,10 +24,10 @@ defmodule Fusebox.VM.InstanceRedactTest do
     assert status.state.name == "space-a"
   end
 
-  test "forget_secrets/1 drops the bundle once it is in the rootfs" do
+  test "drop_secrets/1 drops the bundle once it is in the rootfs" do
     state = %Instance{name: "space-a", opts: [name: "space-a", bundle_map: %{"K" => @canary}]}
 
-    forgotten = Instance.forget_secrets(state)
+    forgotten = Instance.drop_secrets(state)
 
     refute Keyword.has_key?(forgotten.opts, :bundle_map)
     assert forgotten.opts[:name] == "space-a"
