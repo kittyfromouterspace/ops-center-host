@@ -153,10 +153,18 @@ switching to `alert`.
 
 ## Guest console output
 
-Guest serial output is forwarded to the log store. Reads are capped per poll
-and the log file is truncated when it grows past its limit, so a guest
-cannot exhaust host disk or memory. Applications must not print secrets to
-stdout/stderr: whatever they print leaves the host.
+Guest serial output stays on the host by default: it is written to the
+VM's `serial.log`, readable through `get_vm_logs` and the boot-failure
+diagnostic. Reads are capped per poll and the file is truncated when it
+grows past its limit, so a guest cannot exhaust host disk or memory.
+
+`FUSEBOX_FORWARD_SERIAL_LOGS=on` forwards console lines to the log store.
+They are stripped of ANSI codes and redacted first (values after
+password/secret/token-style keys, `Authorization` headers, passwords in
+URLs, common token shapes, key material), but redaction of free text is best
+effort: an application that prints a secret with no recognisable key or
+shape leaks it. Applications should ship their own logs and must not print
+secrets to stdout/stderr.
 
 ## Operator checklist
 

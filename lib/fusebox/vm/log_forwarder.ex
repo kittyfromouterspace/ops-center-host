@@ -1,9 +1,13 @@
 defmodule Fusebox.VM.LogForwarder do
   @moduledoc """
-  Forwards VM serial console logs to VictoriaLogs.
+  Tails VM serial console logs; optionally forwards them to VictoriaLogs.
 
-  Subscribes to VM lifecycle events and tails each running VM's serial.log,
-  shipping lines to VictoriaLogs via the existing LogShipper. Lines are tagged
+  Subscribes to VM lifecycle events and tails each running VM's serial.log.
+  B-5179: the console is tenant-controlled and bypasses the app's own log
+  redaction, so lines leave the host only when
+  `config :fusebox, :forward_serial_logs` is true; they are then stripped of
+  ANSI codes and redacted (`Fusebox.Redact.redact_line/1`, best effort) and
+  shipped via the LogShipper. Lines are tagged
   with `service: <project_slug>` so they appear under the correct project in
   OpsCenter's Signal Intel view.
 
@@ -142,14 +146,41 @@ defmodule Fusebox.VM.LogForwarder do
   end
 
   defp read_and_ship(vm_state) do
-    {lines, new_state} =
-      read_new_lines(vm_state,
+    {entries, new_state} =
+      poll_vm(vm_state,
+        forward: forward?(),
         max_read_bytes: @max_read_bytes,
         max_file_bytes: Application.get_env(:fusebox, :serial_log_max_bytes, @max_file_bytes)
       )
 
-    Enum.each(lines, &ship_line(vm_state, &1))
+    Enum.each(entries, &Fusebox.VictoriaLogs.LogShipper.push/1)
     new_state
+  end
+
+  @doc """
+  B-5179: whether guest console lines leave the host
+  (`config :fusebox, :forward_serial_logs`, default false).
+  """
+  def forward?, do: Application.get_env(:fusebox, :forward_serial_logs, false) == true
+
+  @doc false
+  # One poll of one VM: the log entries to ship and the new tracking state.
+  # The file is read (and truncated past the cap) whether or not lines are
+  # forwarded; forwarded lines are stripped and redacted first (B-5179).
+  def poll_vm(vm_state, opts) do
+    {lines, new_state} = read_new_lines(vm_state, opts)
+
+    entries =
+      if Keyword.get(opts, :forward, false) do
+        lines
+        |> Enum.map(&Fusebox.Redact.redact_line/1)
+        |> Enum.reject(&(&1 == ""))
+        |> Enum.map(&log_entry(vm_state, &1))
+      else
+        []
+      end
+
+    {entries, new_state}
   end
 
   @doc false
@@ -224,20 +255,17 @@ defmodule Fusebox.VM.LogForwarder do
 
   defp maybe_truncate(vm_state, pos, _size, _max_file), do: %{vm_state | file_size: pos}
 
-  defp ship_line(vm_state, line) do
-    entry =
-      %{
-        "_msg" => line,
-        "_time" => DateTime.utc_now() |> DateTime.to_iso8601(),
-        "level" => detect_level(line),
-        "service" => vm_state.slug,
-        "host" => to_string(node()),
-        "vm" => vm_state.name,
-        "source" => "serial"
-      }
-      |> put_artifact_hash(vm_state.name)
-
-    Fusebox.VictoriaLogs.LogShipper.push(entry)
+  defp log_entry(vm_state, line) do
+    %{
+      "_msg" => line,
+      "_time" => DateTime.utc_now() |> DateTime.to_iso8601(),
+      "level" => detect_level(line),
+      "service" => vm_state.slug,
+      "host" => to_string(node()),
+      "vm" => vm_state.name,
+      "source" => "serial"
+    }
+    |> put_artifact_hash(vm_state.name)
   end
 
   # B-313: stamp the deploy correlation key. The VM name is `<slug>-<12hex hash>`
