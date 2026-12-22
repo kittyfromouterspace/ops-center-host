@@ -10,6 +10,11 @@ enough.
 A failed lookup means "unknown", not "no owners".
 
 - Both lookups return `{:ok, names}` or `{:error, reason}`.
+- `KernelTruth.scan/0` turns an unreadable `/proc` into `[]` (with a warning)
+  rather than raising, so a rescue alone would not catch it. A new
+  `KernelTruth.scan_checked/1` returns `{:error, reason}` for that case;
+  `scan/0` keeps its behaviour on top of it, and the pruner uses the checked
+  one.
 - A pure `tick/4` (running, registered, taps, previous candidates) returns
   `{taps to delete, candidates}`. If either lookup failed it deletes nothing
   and keeps the previous candidates unchanged, so one bad tick neither deletes
