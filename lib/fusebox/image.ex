@@ -1435,12 +1435,40 @@ defmodule Fusebox.Image do
 
         with {:ok, apk_packages, downloads} <- parse_package_entries(lines),
              :ok <- install_apk_packages(mount_point, apk_packages),
+             :ok <- link_php(mount_point),
              :ok <- install_downloads(mount_point, downloads) do
           :ok
         end
 
       {:error, reason} ->
         {:error, {:packages_read_failed, reason}}
+    end
+  end
+
+  @doc """
+  B-5157: Alpine's `php84` package installs only `usr/bin/php84`; the `php`
+  command comes from `php83`. Guests run `php artisan ...`, so link
+  `usr/bin/php -> php84` (relative, resolved inside the guest) when `php84`
+  is installed and nothing named `php` exists. Uses lstat only; a symlinked
+  `usr/bin` is left alone so nothing outside the image is touched.
+  """
+  @spec link_php(String.t()) :: :ok | {:error, term()}
+  def link_php(mount_point) do
+    bin = Path.join(mount_point, "usr/bin")
+
+    with {:ok, %File.Stat{type: :directory}} <- File.lstat(bin),
+         {:ok, %File.Stat{type: :regular}} <- File.lstat(Path.join(bin, "php84")),
+         {:error, :enoent} <- File.lstat(Path.join(bin, "php")) do
+      case File.ln_s("php84", Path.join(bin, "php")) do
+        :ok ->
+          Logger.info("Linked usr/bin/php to php84 (B-5157)")
+          :ok
+
+        {:error, reason} ->
+          {:error, {:php_link_failed, reason}}
+      end
+    else
+      _ -> :ok
     end
   end
 
