@@ -27,7 +27,7 @@ defmodule Fusebox.SafeTarTest do
         octal(mode, 8) <>
         octal(0, 8) <>
         octal(0, 8) <>
-        octal(byte_size(data), 12) <>
+        octal(Keyword.get(opts, :size, byte_size(data)), 12) <>
         octal(0, 12) <>
         String.duplicate(" ", 8) <>
         type <>
@@ -41,7 +41,9 @@ defmodule Fusebox.SafeTarTest do
     <<pre::binary-size(148), _::binary-size(8), post::binary>> = header
     header = pre <> chk <> post
 
-    header <> data <> :binary.copy(<<0>>, rem(512 - rem(byte_size(data), 512), 512))
+    if Keyword.get(opts, :header_only, false),
+      do: header,
+      else: header <> data <> :binary.copy(<<0>>, rem(512 - rem(byte_size(data), 512), 512))
   end
 
   defp pad(s, n), do: s <> :binary.copy(<<0>>, n - byte_size(s))
@@ -193,6 +195,85 @@ defmodule Fusebox.SafeTarTest do
       <<pre::binary-size(10), _, rest::binary>> = entry("f", "0", data: "x")
       t = tarball(root, [pre <> "Z" <> rest])
       assert {:error, {_, :bad_header}} = SafeTar.extract(t, dest)
+    end
+  end
+
+  describe "header data and malformed archives (B-5171)" do
+    defp pax(records), do: Enum.map_join(records, &pax_record/1)
+
+    # "<len> key=value\n", where <len> counts the whole record, itself included.
+    defp pax_record({k, v}) do
+      body = " #{k}=#{v}\n"
+      len = Enum.find(1..10, &(byte_size(Integer.to_string(byte_size(body) + &1)) == &1))
+      "#{byte_size(body) + len}#{body}"
+    end
+
+    test "a pax header declaring 2 MiB is refused before any of it is read", %{
+      root: root,
+      dest: dest
+    } do
+      t = tarball(root, [entry("pax", "x", size: 2 * 1024 * 1024, header_only: true)])
+      assert {:error, {_, :header_too_large}} = SafeTar.extract(t, dest)
+    end
+
+    test "a GNU long name over 1 MiB is refused too", %{root: root, dest: dest} do
+      t = tarball(root, [entry("././@LongLink", "L", size: 1024 * 1024 + 1, header_only: true)])
+      assert {:error, {_, :header_too_large}} = SafeTar.extract(t, dest)
+    end
+
+    test "a pax header up to 1 MiB is still read", %{root: root, dest: dest} do
+      data =
+        pax([
+          {"path", "long/" <> String.duplicate("a", 200)},
+          {"comment", String.duplicate("c", 4000)}
+        ])
+
+      t = tarball(root, [entry("pax", "x", data: data), entry("ignored", "0", data: "hi")])
+      assert :ok = SafeTar.extract(t, dest)
+      assert File.read!(Path.join([dest, "long", String.duplicate("a", 200)])) == "hi"
+    end
+
+    for {label, data} <- [
+          {"a non-numeric record length", "xx path=a\n"},
+          {"a record length beyond the data", "99 path=a\n"},
+          {"a record without =", "9 pathab\n"},
+          {"a record without its newline", "9 path=ab"},
+          {"a non-numeric size", "13 size=12ab\n"},
+          {"a negative size", "11 size=-5\n"},
+          {"a truncated record", "20 path=abc"}
+        ] do
+      test "#{label} is a bad header, not a raise", %{root: root, dest: dest} do
+        t = tarball(root, [entry("pax", "x", data: unquote(data)), entry("f", "0", data: "x")])
+        assert {:error, {_, :bad_header}} = SafeTar.extract(t, dest)
+      end
+    end
+
+    test "corrupt gzip data is an error, not a raise", %{root: root, dest: dest} do
+      <<head::binary-size(20), _::binary>> = :zlib.gzip(String.duplicate("x", 4096))
+      path = Path.join(root, "bad.tar.gz")
+      File.write!(path, head <> :crypto.strong_rand_bytes(2048))
+      assert {:error, {_, reason}} = SafeTar.extract(path, dest)
+      assert reason in [:bad_gzip, :bad_header, :truncated]
+    end
+
+    test "random bytes after a valid header never raise", %{root: root} do
+      for i <- 1..200 do
+        junk = :crypto.strong_rand_bytes(:rand.uniform(3000))
+        type = Enum.at(["0", "x", "L", "K", "g", "5", "2"], rem(i, 7))
+        body = entry("m", type, data: junk) <> junk
+        dest = Path.join(root, "fuzz-#{i}")
+        t = tarball(root, [body], gzip: rem(i, 2) == 0)
+
+        result =
+          try do
+            SafeTar.extract(t, dest)
+          rescue
+            e -> {:raised, Exception.message(e)}
+          end
+
+        assert result == :ok or match?({:error, {_, _}}, result),
+               "case #{i} (#{type}): #{inspect(result)}"
+      end
     end
   end
 
