@@ -1446,26 +1446,61 @@ defmodule Fusebox.Image do
   end
 
   @doc """
-  B-5157: Alpine's `php84` package installs only `usr/bin/php84`; the `php`
-  command comes from `php83`. Guests run `php artisan ...`, so link
-  `usr/bin/php -> php84` (relative, resolved inside the guest) when `php84`
-  is installed and nothing named `php` exists. Uses lstat only; a symlinked
-  `usr/bin` is left alone so nothing outside the image is touched.
+  B-5157/B-5158: Alpine's `phpNN` packages install only `usr/bin/phpNN` and
+  `usr/sbin/php-fpmNN` (php83 also ships `php`). The build agent installs the
+  project's pinned PHP, and guests run `php artisan ...` and `php-fpm`, so
+  link `usr/bin/php -> phpNN` and `usr/sbin/php-fpm -> php-fpmNN` for the
+  installed version (the highest when several are) where nothing of that
+  name exists. Relative links, resolved inside the guest; lstat only, and a
+  symlinked `usr/bin` or `usr/sbin` is left alone so nothing outside the
+  image is touched.
   """
   @spec link_php(String.t()) :: :ok | {:error, term()}
   def link_php(mount_point) do
     bin = Path.join(mount_point, "usr/bin")
 
+    case installed_php(bin) do
+      nil ->
+        :ok
+
+      nn ->
+        with :ok <- link_if_absent(bin, "php", "php#{nn}") do
+          link_if_absent(Path.join(mount_point, "usr/sbin"), "php-fpm", "php-fpm#{nn}")
+        end
+    end
+  end
+
+  # The highest NN with a regular usr/bin/phpNN, or nil.
+  defp installed_php(bin) do
     with {:ok, %File.Stat{type: :directory}} <- File.lstat(bin),
-         {:ok, %File.Stat{type: :regular}} <- File.lstat(Path.join(bin, "php84")),
-         {:error, :enoent} <- File.lstat(Path.join(bin, "php")) do
-      case File.ln_s("php84", Path.join(bin, "php")) do
+         {:ok, names} <- File.ls(bin) do
+      names
+      |> Enum.flat_map(fn name ->
+        case Regex.run(~r/\Aphp(\d\d)\z/, name) do
+          [_, nn] -> [nn]
+          _ -> []
+        end
+      end)
+      |> Enum.filter(
+        &match?({:ok, %File.Stat{type: :regular}}, File.lstat(Path.join(bin, "php#{&1}")))
+      )
+      |> Enum.max(fn -> nil end)
+    else
+      _ -> nil
+    end
+  end
+
+  defp link_if_absent(dir, name, target) do
+    with {:ok, %File.Stat{type: :directory}} <- File.lstat(dir),
+         {:ok, %File.Stat{type: :regular}} <- File.lstat(Path.join(dir, target)),
+         {:error, :enoent} <- File.lstat(Path.join(dir, name)) do
+      case File.ln_s(target, Path.join(dir, name)) do
         :ok ->
-          Logger.info("Linked usr/bin/php to php84 (B-5157)")
+          Logger.info("Linked #{name} to #{target} (B-5158)")
           :ok
 
         {:error, reason} ->
-          {:error, {:php_link_failed, reason}}
+          {:error, {:php_link_failed, name, reason}}
       end
     else
       _ -> :ok

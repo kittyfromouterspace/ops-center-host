@@ -1,6 +1,6 @@
 defmodule Fusebox.ImagePhpLinkTest do
   @moduledoc """
-  B-5157: Alpine's php84 package installs only `usr/bin/php84`; the `php`
+  B-5157/B-5158: Alpine's phpNN packages install only `usr/bin/phpNN`; the `php`
   command comes from php83. Laravel guests run `php artisan ...`, so the
   assembled image needs `usr/bin/php -> php84`.
   """
@@ -12,7 +12,13 @@ defmodule Fusebox.ImagePhpLinkTest do
     root = Path.join(System.tmp_dir!(), "php-link-#{System.unique_integer([:positive])}")
     File.mkdir_p!(Path.join(root, "usr/bin"))
 
-    Enum.each(files, fn {rel, content} -> File.write!(Path.join(root, rel), content) end)
+    File.mkdir_p!(Path.join(root, "usr/sbin"))
+
+    Enum.each(files, fn {rel, content} ->
+      File.mkdir_p!(Path.dirname(Path.join(root, rel)))
+      File.write!(Path.join(root, rel), content)
+    end)
+
     on_exit(fn -> File.rm_rf!(root) end)
     root
   end
@@ -39,6 +45,46 @@ defmodule Fusebox.ImagePhpLinkTest do
 
     assert :ok = Image.link_php(root)
     assert {:error, :enoent} = File.lstat(Path.join(root, "usr/bin/php"))
+  end
+
+  # B-5158: the guest gets the project's pinned PHP (php82/83/84).
+  test "links the installed version's php and php-fpm, whichever it is" do
+    root = mount([{"usr/bin/php82", "82"}, {"usr/sbin/php-fpm82", "fpm82"}])
+
+    assert :ok = Image.link_php(root)
+    assert File.read_link!(Path.join(root, "usr/bin/php")) == "php82"
+    assert File.read_link!(Path.join(root, "usr/sbin/php-fpm")) == "php-fpm82"
+  end
+
+  test "php84 with fpm gets both links" do
+    root = mount([{"usr/bin/php84", "84"}, {"usr/sbin/php-fpm84", "fpm84"}])
+
+    assert :ok = Image.link_php(root)
+    assert File.read_link!(Path.join(root, "usr/bin/php")) == "php84"
+    assert File.read_link!(Path.join(root, "usr/sbin/php-fpm")) == "php-fpm84"
+  end
+
+  test "php83 keeps its own php; php-fpm is still linked" do
+    root = mount([{"usr/bin/php83", "83"}, {"usr/bin/php", "own"}, {"usr/sbin/php-fpm83", "f"}])
+
+    assert :ok = Image.link_php(root)
+    assert File.read!(Path.join(root, "usr/bin/php")) == "own"
+    assert File.read_link!(Path.join(root, "usr/sbin/php-fpm")) == "php-fpm83"
+  end
+
+  test "an existing php-fpm is kept" do
+    root =
+      mount([{"usr/bin/php84", "84"}, {"usr/sbin/php-fpm84", "f"}, {"usr/sbin/php-fpm", "own"}])
+
+    assert :ok = Image.link_php(root)
+    assert File.read!(Path.join(root, "usr/sbin/php-fpm")) == "own"
+  end
+
+  test "with several versions the highest is linked" do
+    root = mount([{"usr/bin/php83", "83"}, {"usr/bin/php84", "84"}])
+
+    assert :ok = Image.link_php(root)
+    assert File.read_link!(Path.join(root, "usr/bin/php")) == "php84"
   end
 
   test "does nothing when usr/bin is a symlink" do
