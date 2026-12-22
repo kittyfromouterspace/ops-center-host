@@ -56,7 +56,7 @@ defmodule Fusebox.MixProject do
 
       # B-2827: the quality gate runner (scripts/quality.sh +
       # Fusebox.Steps.* execute through it).
-      {:ops_center_runtime, github: "kittyfromouterspace/opscenter-runtime", tag: "v1.1.0"}
+      {:ops_center_runtime, github: "kittyfromouterspace/opscenter-runtime", tag: "v1.1.3"}
     ]
 
     common
