@@ -26,6 +26,10 @@ defmodule Fusebox.VM do
   # on stdout at each boundary; the host parses them into per-phase spans.
   @mark_prefix "__FBMARK__"
 
+  # B-5146: the exit code both restart scripts use when `bin/migrate` fails.
+  # `restart_result/1` maps it to `{:migrate_failed, tail}`.
+  @migrate_failed_exit 86
+
   # The canonical boundary order. Spans are formed between ADJACENT PRESENT
   # marks, so a release with no `bin/migrate` (no `migrated`/`migrate_settled`)
   # yields `app_daemon_spawn` measured straight from `stopped` instead of a
@@ -1112,18 +1116,8 @@ defmodule Fusebox.VM do
       # the fast path.
       emit_app_phase_spans(exec_result, ctx)
 
-      result =
-        case exec_result do
-          {:ok, %{exit_code: 0}} ->
-            Logger.info("App restarted in VM", vm: vm_name, release: release_name)
-            :ok
-
-          {:ok, %{exit_code: code, stderr: stderr}} ->
-            {:error, {:restart_failed, "exit #{code}: #{stderr}"}}
-
-          {:error, reason} ->
-            {:error, reason}
-        end
+      result = restart_result(exec_result)
+      if result == :ok, do: Logger.info("App restarted in VM", vm: vm_name, release: release_name)
 
       # B-315: ship the migrate transcript to VictoriaLogs regardless of outcome
       # (especially useful on failure). Best-effort; never changes `result`.
@@ -1134,6 +1128,24 @@ defmodule Fusebox.VM do
       result
     end
   end
+
+  @doc """
+  The restart exec's outcome as `restart_app/2` returns it.
+
+  B-5146: exit #{@migrate_failed_exit} means `bin/migrate` failed and the
+  daemon was never started; stderr carries the migrate.log tail. The caller
+  treats it like any failed start: the new version does not go live.
+  """
+  @spec restart_result({:ok, map()} | {:error, term()}) :: :ok | {:error, term()}
+  def restart_result({:ok, %{exit_code: 0}}), do: :ok
+
+  def restart_result({:ok, %{exit_code: @migrate_failed_exit, stderr: stderr}}),
+    do: {:error, {:migrate_failed, stderr}}
+
+  def restart_result({:ok, %{exit_code: code, stderr: stderr}}),
+    do: {:error, {:restart_failed, "exit #{code}: #{stderr}"}}
+
+  def restart_result({:error, reason}), do: {:error, reason}
 
   # B-367: optionally drop the app from root to a non-root service user at launch.
   #
@@ -1151,10 +1163,12 @@ defmodule Fusebox.VM do
   # `su-exec` is baked into the base image by Ansible as a follow-up for cleanliness.
   # The user is created on demand (idempotent) and `/opt/app` + `/tmp/app` + `$HOME`
   # are chowned to it — all gated, all idempotent, all no-ops when the var is empty.
-  @doc false
 
-  # The original BEAM restart script, verbatim (B-4732 extraction only).
-  defp elixir_restart_cmd(release_name, run_migrations?) do
+  # The BEAM restart script (B-4732 extraction). B-5146: a failed migrate
+  # still runs the settle sweep (its BEAM and heart must not linger), then
+  # exits before the daemon. Public for tests.
+  @doc false
+  def elixir_restart_cmd(release_name, run_migrations?) do
     mark_helper_sh() <>
       "__m begin; " <>
       heart_probe_sh("had_heart") <>
@@ -1180,6 +1194,7 @@ defmodule Fusebox.VM do
       "__m stopped; " <>
       "export RELEASE_TMP=/tmp/app && mkdir -p /tmp/app && " <>
       "rm -rf /tmp/app/pipe /tmp/app/log && " <>
+      "migrate_failed=0; " <>
       nonroot_launch_shim() <>
       guest_swap_shim() <>
       migrate_block(run_migrations?, release_name) <>
@@ -1187,6 +1202,7 @@ defmodule Fusebox.VM do
       "  if ! run_as sh /opt/app/bin/migrate > \"$RELEASE_TMP\"/migrate.log 2>&1; then " <>
       "    echo 'fusebox: migrate failed — tail of $RELEASE_TMP/migrate.log:' >&2; " <>
       "    tail -n 40 \"$RELEASE_TMP\"/migrate.log >&2 2>/dev/null; " <>
+      "    migrate_failed=1; " <>
       "  fi; " <>
       "  __m migrated; " <>
       "  " <>
@@ -1205,6 +1221,7 @@ defmodule Fusebox.VM do
       "  done; " <>
       "  __m migrate_settled; " <>
       "fi; " <>
+      "if [ \"$migrate_failed\" = 1 ]; then exit #{@migrate_failed_exit}; fi; " <>
       "run_as /opt/app/bin/#{release_name} daemon; " <>
       "__m daemon_spawned; " <>
       "appeared=0; first_pid=; " <>
@@ -1248,11 +1265,11 @@ defmodule Fusebox.VM do
       if run_migrations? do
         # A failed migration stops the start (like prestart): new code must
         # not run against a schema it was not written for. The tail lands
-        # in last_swap_error. (BEAM path: unchanged, see restart_app.)
+        # in last_swap_error. Same exit code as the BEAM script (B-5146).
         "if [ -f /opt/app/bin/migrate ]; then " <>
           "  if ! run_as sh /opt/app/bin/migrate > \"$RELEASE_TMP\"/migrate.log 2>&1; then " <>
           "    echo 'fusebox: migrate failed — tail of $RELEASE_TMP/migrate.log:' >&2; " <>
-          "    tail -n 40 \"$RELEASE_TMP\"/migrate.log >&2 2>/dev/null; exit 1; " <>
+          "    tail -n 40 \"$RELEASE_TMP\"/migrate.log >&2 2>/dev/null; exit #{@migrate_failed_exit}; " <>
           "  fi; " <>
           "fi; "
       else
