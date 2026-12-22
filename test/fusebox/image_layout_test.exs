@@ -87,7 +87,7 @@ defmodule Fusebox.ImageLayoutTest do
     [failure_branch | _] = String.split(after_migrate, "fi; ", parts: 2)
 
     assert failure_branch =~ "migrate failed"
-    assert failure_branch =~ "exit 1"
+    assert failure_branch =~ "exit 86"
 
     {migrate_at, _} = :binary.match(cmd, "/opt/app/bin/migrate")
     {daemon_at, _} = :binary.match(cmd, "/opt/app/bin/myapp daemon")
