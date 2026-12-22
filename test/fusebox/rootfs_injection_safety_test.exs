@@ -92,7 +92,8 @@ defmodule Fusebox.RootfsInjectionSafetyTest do
   end
 
   describe "tenant tarball extraction" do
-    test ":erl_tar refuses a symlink that leaves the extraction directory" do
+    # B-5165: the image bake unpacks with Fusebox.SafeTar (see safe_tar_test.exs).
+    test "SafeTar refuses a symlink that leaves the extraction directory" do
       dir = Path.join(System.tmp_dir!(), "tar-#{System.unique_integer([:positive])}")
       File.mkdir_p!(Path.join(dir, "out"))
       on_exit(fn -> File.rm_rf!(dir) end)
@@ -108,11 +109,10 @@ defmodule Fusebox.RootfsInjectionSafetyTest do
           [:compressed]
         )
 
-      assert {:error, {_, :unsafe_symlink}} =
-               :erl_tar.extract(String.to_charlist(tarball), [
-                 :compressed,
-                 {:cwd, String.to_charlist(Path.join(dir, "out"))}
-               ])
+      assert {:error, {"app/env.sh -> /etc", :unsafe_symlink}} =
+               Fusebox.SafeTar.extract(tarball, Path.join(dir, "out"))
+
+      refute File.exists?(Path.join(dir, "out/app/env.sh"))
     end
   end
 end
