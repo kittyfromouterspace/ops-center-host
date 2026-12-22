@@ -650,15 +650,12 @@ defmodule Fusebox.Image do
     app_dir = Path.join(mount_point, "opt/app")
     File.mkdir_p!(app_dir)
 
-    # Extract tarball with strip-components behavior
-    # :erl_tar doesn't support strip-components, so we extract to a temp dir
-    # and move contents
+    # Extract to a temp dir, then move the contents (strip-components=1).
+    # B-5165: Fusebox.SafeTar, not :erl_tar, which refused every ".." symlink
+    # (it resolves a link target from the extract root, not the link's dir).
     tmp_extract = Fusebox.TmpDir.make!("fusebox-extract-")
 
-    case :erl_tar.extract(String.to_charlist(tarball), [
-           :compressed,
-           {:cwd, String.to_charlist(tmp_extract)}
-         ]) do
+    case Fusebox.SafeTar.extract(tarball, tmp_extract) do
       :ok ->
         # B-083: refuse a release that won't fit BEFORE the copy fails with
         # an opaque `File.CopyError reason: :enospc` mid-bake. Checks the
