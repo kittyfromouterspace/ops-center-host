@@ -760,19 +760,49 @@ defmodule Fusebox.HAProxyRuntime do
   end
 
   @doc """
-  Reconcile the runtime map to `desired` (`domain => backend`) over the socket:
-  add new keys, update changed values, delete removed keys. No file, no reload.
+  Reconcile a map to `desired` (`key => backend`): persist it to the map file,
+  then add new keys, update changed values and delete removed keys over the
+  socket. No reload.
+
+  B-13: the file is written first, and even when the socket is down. HAProxy
+  reads the file on every reload (every deploy on the file-model edge); a
+  runtime-only map came back empty until the next sync.
   """
   @spec sync_domain_map(String.t(), [{String.t(), String.t()}] | map()) :: :ok | {:error, term()}
   def sync_domain_map(mapfile, desired) do
     desired = Map.new(desired)
 
-    with {:ok, current} <- list_map(mapfile) do
+    with :ok <- persist_map(mapfile, desired),
+         {:ok, current} <- list_map(mapfile) do
       current
       |> plan_map(desired)
       |> Enum.map(&apply_map_op(mapfile, &1))
       |> Enum.find(:ok, &match?({:error, _}, &1))
     end
+  end
+
+  # In place, like haproxy.cfg: fusebox owns the map file, root owns
+  # /etc/haproxy (no tmp + rename there). Unchanged content is not rewritten.
+  defp persist_map(mapfile, desired) do
+    content = map_file_content(desired)
+
+    with :ok <- Fusebox.FS.validate_path(mapfile) do
+      case File.read(mapfile) do
+        {:ok, ^content} -> :ok
+        _ -> Fusebox.FS.write_file(mapfile, content)
+      end
+    end
+  end
+
+  @doc false
+  # Pure: the map file body, sorted by key. Public for tests.
+  @spec map_file_content(map()) :: String.t()
+  def map_file_content(desired) do
+    body = for {k, v} <- Enum.sort(desired), do: "#{k} #{v}\n"
+
+    IO.iodata_to_binary([
+      "# key -> backend (maintained by fusebox for ops_center; do not edit)\n" | body
+    ])
   end
 
   @doc false
