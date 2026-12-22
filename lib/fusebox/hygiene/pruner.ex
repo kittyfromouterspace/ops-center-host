@@ -24,33 +24,55 @@ defmodule Fusebox.Hygiene.Pruner do
 
   def init(_opts) do
     schedule_prune()
-    {:ok, %{}}
+    {:ok, %{candidates: MapSet.new()}}
   end
 
   def handle_info(:prune, state) do
-    do_prune()
+    candidates = do_prune(Map.get(state, :candidates, MapSet.new()))
     schedule_prune()
-    {:noreply, state}
+    {:noreply, %{state | candidates: candidates}}
   end
 
   defp schedule_prune do
     Process.send_after(self(), :prune, @interval_ms)
   end
 
-  defp do_prune do
-    running = running_vm_names()
-
-    stale_taps()
-    |> Enum.reject(fn tap -> tap_belongs_to_vm?(tap, running) end)
-    |> Enum.each(&delete_tap/1)
+  # B-5173: the VM scan and the tap scan are not atomic, and VM.Instance
+  # creates a VM's tap before its VMM exists. A tick that scanned the VMs just
+  # before a vm-start and the taps just after its tap-add deleted the new VM's
+  # tap (seen 70 ms after creation): the VM booted with no eth0. So owners
+  # include instances still configuring (VMInstanceRegistry), and a tap goes
+  # only when it was unowned on two consecutive ticks.
+  defp do_prune(previous) do
+    owners = owners(running_vm_names(), registered_vm_names())
+    {delete, candidates} = plan(owners, stale_taps(), previous)
+    Enum.each(delete, &delete_tap/1)
+    candidates
   end
 
+  @doc false
+  # Pure core: `{taps to delete now, taps unowned this tick}`.
+  @spec plan(MapSet.t(String.t()), [String.t()], MapSet.t(String.t())) ::
+          {[String.t()], MapSet.t(String.t())}
+  def plan(owners, taps, previous) do
+    unowned = Enum.reject(taps, &tap_belongs_to_vm?(&1, owners))
+    delete = Enum.filter(unowned, &MapSet.member?(previous, &1))
+    {delete, MapSet.new(unowned -- delete)}
+  end
+
+  @doc false
+  def owners(running, registered), do: MapSet.new(Enum.concat(running, registered))
+
   defp running_vm_names do
-    Fusebox.KernelTruth.scan()
-    |> Enum.map(& &1.name)
-    |> MapSet.new()
+    Enum.map(Fusebox.KernelTruth.scan(), & &1.name)
   rescue
-    _ -> MapSet.new()
+    _ -> []
+  end
+
+  defp registered_vm_names do
+    Registry.select(Fusebox.VMInstanceRegistry, [{{:"$1", :_, :_}, [], [:"$1"]}])
+  rescue
+    _ -> []
   end
 
   defp stale_taps do
@@ -77,7 +99,7 @@ defmodule Fusebox.Hygiene.Pruner do
   # TAP naming convention: tap-<vm_name> or t-<prefix>-<hash> for long names.
   defp tap_belongs_to_vm?(tap, running) do
     Enum.any?(running, fn vm_name ->
-      tap == tap_name(vm_name) or tap == short_tap_name(vm_name)
+      tap == tap_name(vm_name) or tap == cluster_tap_name(vm_name)
     end)
   end
 
@@ -93,8 +115,9 @@ defmodule Fusebox.Hygiene.Pruner do
     end
   end
 
+  @doc false
   # Same logic as Fusebox.VM.Instance.tap_name/1
-  defp tap_name(vm_name) do
+  def tap_name(vm_name) do
     candidate = "tap-#{vm_name}"
 
     if byte_size(candidate) <= 15 do
@@ -106,8 +129,9 @@ defmodule Fusebox.Hygiene.Pruner do
     end
   end
 
+  @doc false
   # Same logic as Fusebox.VM.Instance.cluster_tap_name/1
-  defp short_tap_name(vm_name) do
+  def cluster_tap_name(vm_name) do
     candidate = "cl-#{vm_name}"
 
     if byte_size(candidate) <= 15 do

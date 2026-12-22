@@ -407,105 +407,25 @@ defmodule Fusebox.VM.Instance do
     # Create TAP device and attach to bridge before configuring Firecracker.
     # B-2753: owned by the VMM user (non-root mode) so its TUNSETIFF needs no
     # capability.
-    :ok = ensure_tap(tap_device, Fusebox.Systemd.Run.vmm_user_for(state.name))
-
-    # Create cluster TAP device for VXLAN overlay (eth1) if configured.
-    # The cluster MAC is derived from the VM name + the host's node name, so
-    # it's stable across this VM's lifetime AND distinct between the two
-    # hosts running the same project. We compute it once here and reuse for
-    # (a) the static FDB entry on the host bridge — required because
-    # `ensure_cluster_tap` disables MAC learning + flooding on the tap, so
-    # without an explicit FDB entry the bridge silently drops unicast to
-    # the VM; and (b) the firecracker network_interface "eth1" config below
-    # so the in-VM MAC matches the FDB entry.
-    {cluster_tap, cluster_mac} =
-      if state.cluster_bridge && state.cluster_ip do
-        ct = cluster_tap_name(state.name)
-        cm = generate_mac("#{state.name}-cluster-#{node()}")
-
-        :ok =
-          ensure_cluster_tap(
-            ct,
-            state.cluster_bridge,
-            cm,
-            Fusebox.Systemd.Run.vmm_user_for(state.name)
-          )
-
-        Logger.info("Cluster network configured",
-          vm: state.name,
-          bridge: state.cluster_bridge,
-          cluster_ip: state.cluster_ip,
-          tap: ct,
-          mac: cm
-        )
-
-        {ct, cm}
-      else
-        {nil, nil}
-      end
-
-    api_sock = Path.join(instance_dir, "firecracker.sock")
-
-    firecracker_base =
-      [id: state.name, firecracker_path: firecracker_bin(), api_sock: api_sock]
-      |> Firecracker.new()
-      |> Firecracker.configure(:boot_source, %{
-        kernel_image_path: kernel_path,
-        boot_args: boot_args
-      })
-      |> Firecracker.configure(:machine_config, %{
-        vcpu_count: state.cpu,
-        mem_size_mib: state.memory
-      })
-      |> maybe_configure_balloon(state)
-      |> then(fn fc ->
-        if serial_log, do: Firecracker.configure(fc, :serial, output_path: serial_log), else: fc
-      end)
-      |> Firecracker.add(:drive, "rootfs",
-        path_on_host: vm_rootfs,
-        is_root_device: true,
-        is_read_only: false
+    with :ok <- ensure_tap(tap_device, Fusebox.Systemd.Run.vmm_user_for(state.name)),
+         {:ok, cluster_tap, cluster_mac} <- configure_cluster_tap(state) do
+      configure_firecracker(
+        state,
+        instance_dir,
+        vm_rootfs,
+        serial_log,
+        kernel_path,
+        ip,
+        tap_device,
+        mac_address,
+        boot_args,
+        cluster_tap,
+        cluster_mac
       )
-
-    case attach_sidecar_drive(firecracker_base, state) do
-      {:ok, firecracker} ->
-        firecracker =
-          firecracker
-          |> Firecracker.add(:network_interface, "eth0",
-            host_dev_name: tap_device,
-            guest_mac: mac_address
-          )
-          |> then(fn fc ->
-            if cluster_tap do
-              # Reuse the cluster_mac already computed (and FDB-installed) above —
-              # generating it twice was harmless but obscured the contract that
-              # the host-side FDB and the guest-side eth1 MAC MUST match.
-              Firecracker.add(fc, :network_interface, "eth1",
-                host_dev_name: cluster_tap,
-                guest_mac: cluster_mac
-              )
-            else
-              fc
-            end
-          end)
-
-        new_state = %{
-          state
-          | firecracker: firecracker,
-            ip: ip,
-            cluster_tap: cluster_tap,
-            serial_log: serial_log
-        }
-
-        {:noreply, new_state, {:continue, :start_vm}}
-
+    else
       {:error, reason} ->
-        Logger.error("Sidecar drive failed integrity check",
-          vm: state.name,
-          reason: inspect(reason)
-        )
-
-        {:stop, {:sidecar_integrity_check_failed, reason}, state}
+        Logger.error("VM network setup failed", vm: state.name, reason: inspect(reason))
+        {:stop, reason, state}
     end
   end
 
@@ -562,9 +482,25 @@ defmodule Fusebox.VM.Instance do
 
         # Apply configuration via HTTP API (drives, network, etc.)
         fc = Firecracker.apply(fc)
+        put_serial(req, state.serial_log, state.name)
 
-        new_state = %{state | firecracker: fc, state: :starting, systemd_unit: unit}
-        {:noreply, new_state, {:continue, :boot_vm}}
+        # B-5173: the dep records a failed PUT in fc.errors and carries on. A
+        # VM without its NIC or a drive must not boot: it would run
+        # unreachable (seen: eth0's tap deleted under it, "No route to host").
+        case config_errors(fc) do
+          :ok ->
+            new_state = %{state | firecracker: fc, state: :starting, systemd_unit: unit}
+            {:noreply, new_state, {:continue, :boot_vm}}
+
+          {:error, errors} ->
+            Logger.error("VM configuration failed, not booting",
+              vm: state.name,
+              errors: inspect(errors)
+            )
+
+            Fusebox.Systemd.Run.stop_scope(state.name)
+            {:stop, {:vm_config_failed, errors}, %{state | firecracker: fc, systemd_unit: unit}}
+        end
 
       {:error, reason} ->
         Logger.error("Failed to start VM via systemd",
@@ -1259,6 +1195,148 @@ defmodule Fusebox.VM.Instance do
     end
 
     :ok
+  end
+
+  # B-5176: the overlay NIC (eth1), only when the project uses the overlay.
+  # The cluster MAC is derived from the VM name + the host's node name, so
+  # it's stable across this VM's lifetime AND distinct between the two
+  # hosts running the same project. We compute it once here and reuse for
+  # (a) the static FDB entry on the host bridge — required because
+  # `ensure_cluster_tap` disables MAC learning + flooding on the tap, so
+  # without an explicit FDB entry the bridge silently drops unicast to
+  # the VM; and (b) the firecracker network_interface "eth1" config below
+  # so the in-VM MAC matches the FDB entry.
+  defp configure_cluster_tap(state) do
+    if state.cluster_bridge && state.cluster_ip do
+      ct = cluster_tap_name(state.name)
+      cm = generate_mac("#{state.name}-cluster-#{node()}")
+
+      with :ok <-
+             ensure_cluster_tap(
+               ct,
+               state.cluster_bridge,
+               cm,
+               Fusebox.Systemd.Run.vmm_user_for(state.name)
+             ) do
+        Logger.info("Cluster network configured",
+          vm: state.name,
+          bridge: state.cluster_bridge,
+          cluster_ip: state.cluster_ip,
+          tap: ct,
+          mac: cm
+        )
+
+        {:ok, ct, cm}
+      end
+    else
+      {:ok, nil, nil}
+    end
+  end
+
+  defp configure_firecracker(
+         state,
+         instance_dir,
+         vm_rootfs,
+         serial_log,
+         kernel_path,
+         ip,
+         tap_device,
+         mac_address,
+         boot_args,
+         cluster_tap,
+         cluster_mac
+       ) do
+    api_sock = Path.join(instance_dir, "firecracker.sock")
+
+    firecracker_base =
+      [id: state.name, firecracker_path: firecracker_bin(), api_sock: api_sock]
+      |> Firecracker.new()
+      |> Firecracker.configure(:boot_source, %{
+        kernel_image_path: kernel_path,
+        boot_args: boot_args
+      })
+      |> Firecracker.configure(:machine_config, %{
+        vcpu_count: state.cpu,
+        mem_size_mib: state.memory
+      })
+      |> maybe_configure_balloon(state)
+      |> Firecracker.add(:drive, "rootfs",
+        path_on_host: vm_rootfs,
+        is_root_device: true,
+        is_read_only: false
+      )
+
+    case attach_sidecar_drive(firecracker_base, state) do
+      {:ok, firecracker} ->
+        firecracker =
+          firecracker
+          |> Firecracker.add(:network_interface, "eth0",
+            host_dev_name: tap_device,
+            guest_mac: mac_address
+          )
+          |> then(fn fc ->
+            if cluster_tap do
+              # Reuse the cluster_mac already computed (and FDB-installed) above —
+              # generating it twice was harmless but obscured the contract that
+              # the host-side FDB and the guest-side eth1 MAC MUST match.
+              Firecracker.add(fc, :network_interface, "eth1",
+                host_dev_name: cluster_tap,
+                guest_mac: cluster_mac
+              )
+            else
+              fc
+            end
+          end)
+
+        new_state = %{
+          state
+          | firecracker: firecracker,
+            ip: ip,
+            cluster_tap: cluster_tap,
+            serial_log: serial_log
+        }
+
+        {:noreply, new_state, {:continue, :start_vm}}
+
+      {:error, reason} ->
+        Logger.error("Sidecar drive failed integrity check",
+          vm: state.name,
+          reason: inspect(reason)
+        )
+
+        {:stop, {:sidecar_integrity_check_failed, reason}, state}
+    end
+  end
+
+  @doc false
+  # B-5173: which recorded API errors stop the start. A missing NIC or drive
+  # makes an unusable VM; anything else (balloon, ...) is only logged.
+  @spec config_errors(Firecracker.t()) :: :ok | {:error, list()}
+  def config_errors(%Firecracker{errors: errors}) do
+    case Enum.filter(errors, fn {key, _} -> key in [:network_interfaces, :drives] end) do
+      [] -> :ok
+      fatal -> {:error, fatal}
+    end
+  end
+
+  @doc false
+  # B-5174: Firecracker 1.17 names the field `serial_out_path`; the dep still
+  # sends `output_path`, which is rejected, so the serial log is set here.
+  def serial_body(path), do: %{serial_out_path: path}
+
+  defp put_serial(_req, nil, _name), do: :ok
+
+  defp put_serial(req, path, name) do
+    case Req.put(req, url: "/serial", json: serial_body(path)) do
+      {:ok, %Req.Response{status: status}} when status in 200..299 ->
+        :ok
+
+      {:ok, %Req.Response{status: status, body: body}} ->
+        Logger.warning("Serial log not configured", vm: name, status: status, body: inspect(body))
+
+      {:error, reason} ->
+        Logger.warning("Serial log not configured", vm: name, reason: inspect(reason))
+    end
   end
 
   # Private helpers
@@ -2034,13 +2112,36 @@ defmodule Fusebox.VM.Instance do
     end
   end
 
-  defp ensure_tap(tap_device, owner) do
-    if !File.exists?("/sys/class/net/#{tap_device}") do
-      :ok = sudo("tap-add", [tap_device | tap_owner_args(owner)])
-    end
+  defp ensure_tap(tap_device, owner), do: setup_tap(tap_device, owner)
 
-    :ok = sudo("link-master", [tap_device, @bridge_name])
-    :ok = sudo("link-up", [tap_device])
+  @doc false
+  # B-5176: every step returns instead of crashing on a badmatch, so a failed
+  # tap setup stops the start with a reason. `opts`: `:sudo` (verb, args ->
+  # :ok | {:error, reason}) and `:net_dir` (default /sys/class/net), for tests.
+  @spec setup_tap(String.t(), String.t() | nil, keyword()) ::
+          :ok | {:error, {:tap_setup_failed, String.t(), term()}}
+  def setup_tap(tap_device, owner, opts \\ []) do
+    sudo = Keyword.get(opts, :sudo, &sudo/2)
+    net_dir = Keyword.get(opts, :net_dir, "/sys/class/net")
+
+    run_steps(sudo, [
+      unless(File.exists?(Path.join(net_dir, tap_device)),
+        do: {"tap-add", [tap_device | tap_owner_args(owner)]}
+      ),
+      {"link-master", [tap_device, @bridge_name]},
+      {"link-up", [tap_device]}
+    ])
+  end
+
+  defp run_steps(sudo, steps) do
+    steps
+    |> Enum.reject(&is_nil/1)
+    |> Enum.reduce_while(:ok, fn {verb, args}, :ok ->
+      case sudo.(verb, args) do
+        :ok -> {:cont, :ok}
+        {:error, reason} -> {:halt, {:error, {:tap_setup_failed, verb, reason}}}
+      end
+    end)
   end
 
   # B-2753: `user <name>` hands the persistent tap to the VMM's user, which
@@ -2048,29 +2149,49 @@ defmodule Fusebox.VM.Instance do
   defp tap_owner_args(nil), do: []
   defp tap_owner_args(owner) when is_binary(owner) and owner != "", do: [owner]
 
-  defp ensure_cluster_tap(tap_device, bridge_name, vm_mac, owner) do
-    if !File.exists?("/sys/class/net/#{tap_device}") do
-      :ok = sudo("tap-add", [tap_device | tap_owner_args(owner)])
+  defp ensure_cluster_tap(tap_device, bridge_name, vm_mac, owner),
+    do: setup_cluster_tap(tap_device, bridge_name, vm_mac, owner)
+
+  @doc false
+  # B-5176: a missing overlay bridge (one the installation never declared) is
+  # `{:error, {:cluster_bridge_missing, bridge}}` before any tap exists; any
+  # other failed step is `{:error, {:tap_setup_failed, step, reason}}`. Both
+  # used to crash the instance process with a badmatch.
+  @spec setup_cluster_tap(String.t(), String.t(), String.t(), String.t() | nil, keyword()) ::
+          :ok | {:error, term()}
+  def setup_cluster_tap(tap_device, bridge_name, vm_mac, owner, opts \\ []) do
+    sudo = Keyword.get(opts, :sudo, &sudo/2)
+    net_dir = Keyword.get(opts, :net_dir, "/sys/class/net")
+
+    if File.exists?(Path.join(net_dir, bridge_name)) do
+      with :ok <-
+             run_steps(sudo, [
+               unless(File.exists?(Path.join(net_dir, tap_device)),
+                 do: {"tap-add", [tap_device | tap_owner_args(owner)]}
+               ),
+               {"link-mtu", [tap_device, to_string(Fusebox.Net.cluster_mtu())]},
+               {"link-master", [tap_device, bridge_name]},
+               {"link-up", [tap_device]}
+             ]) do
+        # Disable MAC learning — VXLAN flooding handles unknown MACs via
+        # per-peer FDB entries, and bridge learning on the tap was adding
+        # noise (entries flapping between local-port and vxlan paths during
+        # ARP flood) that confused the L2 path.
+        _ = sudo.("bridge-isolate", [tap_device])
+
+        # With learning + flood off, the bridge will silently drop unicast
+        # to vm_mac unless we tell it explicitly which port owns that MAC.
+        # Before this change, ARP worked (broadcast bypasses flood-off) but
+        # all subsequent unicast (ICMP, TCP, Erlang distribution) was
+        # dropped at the bridge — breaking every per-project Erlang cluster.
+        # Use `replace` so retries on adoption / restart are idempotent.
+        _ = sudo.("fdb-replace", [normalize_mac(vm_mac), tap_device])
+
+        :ok
+      end
+    else
+      {:error, {:cluster_bridge_missing, bridge_name}}
     end
-
-    :ok = sudo("link-mtu", [tap_device, to_string(Fusebox.Net.cluster_mtu())])
-    :ok = sudo("link-master", [tap_device, bridge_name])
-    :ok = sudo("link-up", [tap_device])
-    # Disable MAC learning — VXLAN flooding handles unknown MACs via
-    # per-peer FDB entries, and bridge learning on the tap was adding
-    # noise (entries flapping between local-port and vxlan paths during
-    # ARP flood) that confused the L2 path.
-    _ = sudo("bridge-isolate", [tap_device])
-
-    # With learning + flood off, the bridge will silently drop unicast
-    # to vm_mac unless we tell it explicitly which port owns that MAC.
-    # Before this change, ARP worked (broadcast bypasses flood-off) but
-    # all subsequent unicast (ICMP, TCP, Erlang distribution) was
-    # dropped at the bridge — breaking every per-project Erlang cluster.
-    # Use `replace` so retries on adoption / restart are idempotent.
-    _ = sudo("fdb-replace", [normalize_mac(vm_mac), tap_device])
-
-    :ok
   end
 
   # `bridge fdb` expects lowercase MAC bytes; `generate_mac/1` produces
