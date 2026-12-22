@@ -225,6 +225,26 @@ defmodule Fusebox.VM.Instance do
 
   # Server callbacks
 
+  # B-5166: a crash report prints state, last message and reason. On
+  # 2026-12-22 a VM that could not start printed `opts.bundle_map` (a
+  # project's secret values) three times. Fusebox.Redact's log filter covers
+  # every process; this keeps :sys.get_status and crash reports of THIS
+  # process clean even without it.
+  @impl true
+  def format_status(status) do
+    status
+    |> Map.take([:state, :message, :reason])
+    |> Map.new(fn {key, value} -> {key, Fusebox.Redact.redact(value)} end)
+    |> then(&Map.merge(status, &1))
+  end
+
+  @doc false
+  # The bundle is only needed until it is written into the rootfs.
+  def forget_secrets(%__MODULE__{opts: opts} = state) when is_list(opts),
+    do: %{state | opts: Keyword.drop(opts, [:bundle_map, :env_content, :boot_token])}
+
+  def forget_secrets(state), do: state
+
   @impl true
   def init(opts) do
     name = Keyword.fetch!(opts, :name)
@@ -369,6 +389,10 @@ defmodule Fusebox.VM.Instance do
       per_vm_pubkey_path,
       bundle_map
     )
+
+    # B-5166: the bundle is in the rootfs now; nothing else here reads it, so
+    # this process stops holding the project's secrets for the VM's lifetime.
+    state = forget_secrets(state)
 
     serial_log = Path.join(instance_dir, "serial.log")
     kernel_path = kernel_path()
