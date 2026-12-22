@@ -18,7 +18,7 @@ Off by default, opt-in with redaction.
 - `config :fusebox, :forward_serial_logs` (env `FUSEBOX_FORWARD_SERIAL_LOGS`),
   default `false`. The forwarder keeps tailing every VM so the size cap
   (`:serial_log_max_bytes`) still holds; it just does not push lines.
-  `serial.log` stays readable on the host (`get_vm_logs`, boot diagnostic).
+  `serial.log` stays readable on the host (`Fusebox.VM.logs`, boot diagnostic).
 - When enabled, each line goes through `Fusebox.Redact.redact_line/1`
   before it is pushed:
   - ANSI escape sequences and other control characters are removed;

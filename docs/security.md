@@ -154,7 +154,7 @@ switching to `alert`.
 ## Guest console output
 
 Guest serial output stays on the host by default: it is written to the
-VM's `serial.log`, readable through `get_vm_logs` and the boot-failure
+VM's `serial.log`, readable on the host (`Fusebox.VM.logs`) and in the boot-failure
 diagnostic. Reads are capped per poll and the file is truncated when it
 grows past its limit, so a guest cannot exhaust host disk or memory.
 
