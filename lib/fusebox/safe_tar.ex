@@ -30,6 +30,11 @@ defmodule Fusebox.SafeTar do
       is already taken fails with `:eexist`.
     * **Modes** are masked to `0o777` (no setuid, setgid or sticky). Owners
       and mtimes are not restored.
+    * **Header data** (`L`, `K`, `x`, `g`) is read into memory, so it is
+      capped at 1 MiB; a larger declared size is refused before any of it is
+      read (`:header_too_large`, B-5171).
+    * **Malformed archive bytes** never raise: a bad header, pax record or
+      size gives `:bad_header`, corrupt gzip `:bad_gzip`.
 
   Errors come back as `{:error, {member, reason}}`.
   """
@@ -39,6 +44,9 @@ defmodule Fusebox.SafeTar do
   @block 512
   @chunk 65_536
   @zero_block :binary.copy(<<0>>, @block)
+  # B-5171: L/K/x/g data is read whole; pax records and long names are a few
+  # hundred bytes in practice.
+  @max_header_data 1_048_576
 
   @type reason ::
           :unsafe_path
@@ -46,6 +54,8 @@ defmodule Fusebox.SafeTar do
           | :unsafe_hardlink
           | :unsupported_member
           | :bad_header
+          | :bad_gzip
+          | :header_too_large
           | :truncated
           | :eexist
           | atom()
@@ -68,29 +78,37 @@ defmodule Fusebox.SafeTar do
   defp do_extract(tarball, dest) do
     File.mkdir_p!(dest)
 
-    case File.open(tarball, [:read, :binary, :raw]) do
-      {:ok, io} ->
-        reader = open_reader(io)
-
-        try do
-          state = %{dest: dest, files: MapSet.new(), dirs: [], links: []}
-          state = read_entries(reader, state, %{})
-
-          # Directory modes after the files (a 0555 directory would refuse
-          # its own children), links after everything.
-          Enum.each(state.dirs, fn {path, mode} -> File.chmod(path, mode) end)
-          create_symlinks(Enum.reverse(state.links), state.dest)
-          :ok
-        catch
-          {:safe_tar, member, reason} -> {:error, {member, reason}}
-        after
-          close_reader(reader)
-          File.close(io)
-        end
-
-      {:error, reason} ->
-        {:error, {Path.basename(tarball), reason}}
+    with {:ok, io} <- File.open(tarball, [:read, :binary, :raw]),
+         {:ok, reader} <- open_reader_or_close(io) do
+      extract_entries(io, reader, dest)
+    else
+      {:error, {_member, _reason}} = err -> err
+      {:error, reason} -> {:error, {Path.basename(tarball), reason}}
     end
+  end
+
+  defp open_reader_or_close(io) do
+    {:ok, open_reader(io)}
+  catch
+    {:safe_tar, member, reason} ->
+      File.close(io)
+      {:error, {member, reason}}
+  end
+
+  defp extract_entries(io, reader, dest) do
+    state = %{dest: dest, files: MapSet.new(), dirs: [], links: []}
+    state = read_entries(reader, state, %{})
+
+    # Directory modes after the files (a 0555 directory would refuse
+    # its own children), links after everything.
+    Enum.each(state.dirs, fn {path, mode} -> File.chmod(path, mode) end)
+    create_symlinks(Enum.reverse(state.links), state.dest)
+    :ok
+  catch
+    {:safe_tar, member, reason} -> {:error, {member, reason}}
+  after
+    close_reader(reader)
+    File.close(io)
   end
 
   # ── Stream reader ────────────────────────────────────────────────────
@@ -102,7 +120,14 @@ defmodule Fusebox.SafeTar do
       <<0x1F, 0x8B, _::binary>> ->
         z = :zlib.open()
         :ok = :zlib.inflateInit(z, 31)
-        {io, z, inflate(z, first), false}
+
+        try do
+          {io, z, inflate(z, first), false}
+        catch
+          {:safe_tar, _, _} = thrown ->
+            :zlib.close(z)
+            throw(thrown)
+        end
 
       _ ->
         {io, nil, first, first == ""}
@@ -125,7 +150,13 @@ defmodule Fusebox.SafeTar do
     end
   end
 
-  defp inflate(z, data), do: z |> :zlib.inflate(data) |> IO.iodata_to_binary()
+  # Corrupt gzip makes zlib raise (:data_error); that is archive bytes, so an
+  # error, not a crash (B-5171).
+  defp inflate(z, data) do
+    z |> :zlib.inflate(data) |> IO.iodata_to_binary()
+  rescue
+    ErlangError -> throw({:safe_tar, "", :bad_gzip})
+  end
 
   defp take({_io, _z, buf, _eof} = r, n) when byte_size(buf) >= n do
     <<out::binary-size(n), rest::binary>> = buf
@@ -262,29 +293,43 @@ defmodule Fusebox.SafeTar do
     end
   end
 
+  # A pax record is "<len> <key>=<value>\n", <len> counting the whole record.
+  # Anything else, and a `size` that is not a non-negative decimal, is a bad
+  # header, never a raise (B-5171).
   defp parse_pax(data, acc \\ %{})
   defp parse_pax("", acc), do: acc
 
   defp parse_pax(data, acc) do
     with {len, " " <> _} when len > 0 and len <= byte_size(data) <- Integer.parse(data),
          <<record::binary-size(len), rest::binary>> <- data,
-         [_len, kv] <- String.split(record, " ", parts: 2),
-         [key, value] <- String.split(String.trim_trailing(kv, "\n"), "=", parts: 2) do
-      acc =
-        case key do
-          "path" -> Map.put(acc, :name, value)
-          "linkpath" -> Map.put(acc, :link, value)
-          "size" -> Map.put(acc, :size, String.to_integer(value))
-          _ -> acc
-        end
-
+         true <- String.ends_with?(record, "\n"),
+         [_len, kv] <- :binary.split(record, " "),
+         [key, value] <- :binary.split(binary_part(kv, 0, byte_size(kv) - 1), "="),
+         {:ok, acc} <- pax_field(key, value, acc) do
       parse_pax(rest, acc)
     else
       _ -> throw({:safe_tar, "pax header", :bad_header})
     end
   end
 
+  defp pax_field("path", value, acc), do: {:ok, Map.put(acc, :name, value)}
+  defp pax_field("linkpath", value, acc), do: {:ok, Map.put(acc, :link, value)}
+
+  defp pax_field("size", value, acc) do
+    case Integer.parse(value) do
+      {size, ""} when size >= 0 -> {:ok, Map.put(acc, :size, size)}
+      _ -> :error
+    end
+  end
+
+  defp pax_field(_key, _value, acc), do: {:ok, acc}
+
   # ── Members ──────────────────────────────────────────────────────────
+
+  # B-5171: header data is read whole, so its size is checked first.
+  defp handle(%{type: type, size: size, name: name}, _r, _state, _pending)
+       when type in ["L", "K", "x", "g"] and size > @max_header_data,
+       do: throw({:safe_tar, name, :header_too_large})
 
   # GNU long name / long link: the data is the name for the next member.
   defp handle(%{type: "L", size: size}, r, state, pending) do
