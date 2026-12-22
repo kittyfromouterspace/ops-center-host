@@ -52,4 +52,46 @@ defmodule Fusebox.VM.LogForwarderShipTest do
   test "the forwarding switch defaults to off" do
     refute LogForwarder.forward?()
   end
+
+  describe "per-VM console forwarding (marker in the instance dir)" do
+    setup %{path: path} do
+      dir =
+        Path.join(
+          Path.dirname(path),
+          "b5179-vm-#{Base.url_encode64(:crypto.strong_rand_bytes(9))}"
+        )
+
+      File.mkdir_p!(dir)
+      on_exit(fn -> File.rm_rf!(dir) end)
+      %{dir: dir}
+    end
+
+    test "set_console_forwarding/2 writes and clears the marker", %{dir: dir} do
+      refute LogForwarder.console_forwarding?(dir)
+      :ok = LogForwarder.set_console_forwarding(dir, true)
+      assert LogForwarder.console_forwarding?(dir)
+      :ok = LogForwarder.set_console_forwarding(dir, false)
+      refute LogForwarder.console_forwarding?(dir)
+      :ok = LogForwarder.set_console_forwarding(dir, nil)
+      refute LogForwarder.console_forwarding?(dir)
+    end
+
+    test "a VM whose instance dir carries the marker is forwarded", %{dir: dir} do
+      log = Path.join(dir, "serial.log")
+      File.write!(log, "\e[1mhello\e[0m\n")
+      vm = %VMState{name: "app-0123456789ab", slug: "app", log_path: log, file_size: 0}
+
+      {[], _} = LogForwarder.poll_vm(vm, [forward: LogForwarder.forward_vm?(vm)] ++ @opts)
+
+      :ok = LogForwarder.set_console_forwarding(dir, true)
+      {entries, _} = LogForwarder.poll_vm(vm, [forward: LogForwarder.forward_vm?(vm)] ++ @opts)
+      assert Enum.map(entries, & &1["_msg"]) == ["hello"]
+    end
+  end
+
+  test "the service tag is the project slug, without the artifact hash" do
+    assert LogForwarder.vm_name_to_slug("ops-center-77a6da46e752") == "ops_center"
+    assert LogForwarder.vm_name_to_slug("space-5244152eaae8") == "space"
+    assert LogForwarder.vm_name_to_slug("my-app-v1712800000") == "my_app"
+  end
 end

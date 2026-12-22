@@ -158,7 +158,10 @@ VM's `serial.log`, readable through `get_vm_logs` and the boot-failure
 diagnostic. Reads are capped per poll and the file is truncated when it
 grows past its limit, so a guest cannot exhaust host disk or memory.
 
-`FUSEBOX_FORWARD_SERIAL_LOGS=on` forwards console lines to the log store.
+The control plane turns forwarding on per VM (deploy option `console_logs`:
+by default for stacks that do not ship their own logs, see the core
+repository's `docs/profiles.md`); `FUSEBOX_FORWARD_SERIAL_LOGS=on` turns it
+on for every VM on the host. Forwarded lines go to the log store.
 They are stripped of ANSI codes and redacted first (values after
 password/secret/token-style keys, `Authorization` headers, passwords in
 URLs, common token shapes, key material), but redaction of free text is best

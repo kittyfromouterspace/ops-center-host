@@ -148,7 +148,7 @@ defmodule Fusebox.VM.LogForwarder do
   defp read_and_ship(vm_state) do
     {entries, new_state} =
       poll_vm(vm_state,
-        forward: forward?(),
+        forward: forward_vm?(vm_state),
         max_read_bytes: @max_read_bytes,
         max_file_bytes: Application.get_env(:fusebox, :serial_log_max_bytes, @max_file_bytes)
       )
@@ -162,6 +162,33 @@ defmodule Fusebox.VM.LogForwarder do
   (`config :fusebox, :forward_serial_logs`, default false).
   """
   def forward?, do: Application.get_env(:fusebox, :forward_serial_logs, false) == true
+
+  @marker "console_forwarding"
+
+  @doc """
+  Per VM: the control plane decides (deploy option `:console_logs`, from the
+  project's stack profile or its config) and VM.Instance records it at start
+  as a marker file in the instance dir, so it survives a fusebox restart and
+  VM adoption. `true` writes the marker; anything else removes it.
+  """
+  def set_console_forwarding(instance_dir, true) do
+    File.write(Path.join(instance_dir, @marker), "")
+  end
+
+  def set_console_forwarding(instance_dir, _off) do
+    case File.rm(Path.join(instance_dir, @marker)) do
+      :ok -> :ok
+      {:error, :enoent} -> :ok
+      err -> err
+    end
+  end
+
+  @doc "Whether the VM whose instance dir this is forwards its console."
+  def console_forwarding?(instance_dir), do: File.exists?(Path.join(instance_dir, @marker))
+
+  @doc false
+  def forward_vm?(%VMState{log_path: log_path}),
+    do: forward?() or console_forwarding?(Path.dirname(log_path))
 
   @doc false
   # One poll of one VM: the log entries to ship and the new tracking state.
@@ -291,9 +318,13 @@ defmodule Fusebox.VM.LogForwarder do
     end
   end
 
-  # Derive project slug from VM name (e.g. "my-app-v123" -> "my_app")
-  defp vm_name_to_slug(name) do
+  @doc false
+  # The project slug for the `service` tag. VM names are `<slug>-<12 hex
+  # artifact hash>` (B-313) or legacy `<slug>-vN` / `<slug>-current`; slugs
+  # use underscores, names hyphens.
+  def vm_name_to_slug(name) do
     name
+    |> String.replace(~r/-[0-9a-f]{12}$/, "")
     |> String.replace(~r/-v\d+$/, "")
     |> String.replace(~r/-current$/, "")
     |> String.replace("-", "_")

@@ -68,6 +68,8 @@ defmodule Fusebox.VM.StartIntent do
     :cluster_bridge,
     :cluster_ip,
     :sidecar_drive,
+    # B-5179: whether the console leaves the host (the control plane's call).
+    :console_logs,
     :network_id,
     :created_at
   ]

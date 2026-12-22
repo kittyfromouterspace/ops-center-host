@@ -35,3 +35,23 @@ Off by default, opt-in with redaction.
   truncated past the cap.
 - Enabled: the pushed line has no ANSI codes and no secret values.
 - `redact_line/1`: one case per pattern, plus ordinary lines unchanged.
+
+## Per VM (owner, 2026-12-23)
+
+The owner asked to enable the console for projects whose console does not
+duplicate their own logs, as a default of the project type. Measured on one
+fleet over the first 30 min after the rollout (counts only, no content
+read): 83 % of ops_center's console lines, ~93 % of the add-on's and 15/20
+of build_agent's were already in their own logs (BEAM apps ship their own);
+the Laravel project shipped no logs of its own at all.
+
+- The control plane decides per VM: deploy option `console_logs`, default by
+  stack (phoenix/otp off, every other stack on), overridable per project.
+- VM.Instance writes a `console_forwarding` marker in the instance dir at
+  start (removed when off); LogForwarder ships a VM when the marker is there
+  or the host-wide switch is on. The marker survives fusebox restarts and
+  adoption; `StartIntent` persists `console_logs` for relaunches. Cold
+  relaunches from the peer registry or FUSEBOX_AUTOSTART_VMS carry no
+  decision and stay off until the next deploy.
+- Fix on the way: the `service` tag kept the 12-hex artifact hash
+  (`ops_center_<hash>`), so console lines never sat under their project.

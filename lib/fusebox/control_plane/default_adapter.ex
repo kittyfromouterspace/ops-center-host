@@ -105,6 +105,8 @@ defmodule Fusebox.ControlPlane.DefaultAdapter do
       # one-shot fallback file — a boot with ops_center unreachable still
       # delivers secrets (the get-ops-center-back-up path).
       |> maybe_put(:bundle_map, Keyword.get(opts, :bundle_map))
+      # B-5179: the control plane decides whether the console leaves the host.
+      |> maybe_put(:console_logs, Keyword.get(opts, :console_logs))
 
     case VM.start(name, start_opts) do
       {:ok, vm} -> {:ok, Map.put(vm, :name, name)}
