@@ -41,7 +41,9 @@ defmodule Fusebox.VictoriaLogs.Logger do
     end
   end
 
-  defp build_entry(level, msg, meta) do
+  @doc false
+  # Public for tests (B-5166).
+  def build_entry(level, msg, meta) do
     message = format_message(msg)
 
     %{
@@ -56,10 +58,21 @@ defmodule Fusebox.VictoriaLogs.Logger do
   end
 
   defp format_message({:string, msg}), do: IO.chardata_to_string(msg)
-  defp format_message({:report, report}), do: inspect(report)
+
+  # B-5166: Elixir's translator keeps the RAW report and adds its text as
+  # :elixir_translation. Ship the text; inspecting the report shipped the
+  # crashed process's whole state. Anything else is redacted first
+  # (Fusebox.Redact's primary filter already ran; this guards a handler
+  # reached some other way).
+  defp format_message({:report, %{elixir_translation: text}}), do: IO.chardata_to_string(text)
+
+  defp format_message({:report, [{:elixir_translation, text} | _]}),
+    do: IO.chardata_to_string(text)
+
+  defp format_message({:report, report}), do: inspect(Fusebox.Redact.redact(report))
 
   defp format_message({format, args}) when is_list(args) do
-    :io_lib.format(format, args) |> IO.chardata_to_string()
+    :io_lib.format(format, Fusebox.Redact.redact(args)) |> IO.chardata_to_string()
   end
 
   defp format_message(msg) when is_binary(msg), do: msg
@@ -118,5 +131,11 @@ defmodule Fusebox.VictoriaLogs.Logger do
 
   defp field_value(v) when is_binary(v), do: String.slice(v, 0, 2_000)
   defp field_value(v) when is_atom(v) or is_number(v), do: to_string(v)
-  defp field_value(v), do: v |> inspect(limit: 50, printable_limit: 500) |> String.slice(0, 2_000)
+
+  defp field_value(v),
+    do:
+      v
+      |> Fusebox.Redact.redact()
+      |> inspect(limit: 50, printable_limit: 500)
+      |> String.slice(0, 2_000)
 end

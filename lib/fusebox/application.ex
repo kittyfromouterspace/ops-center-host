@@ -22,6 +22,10 @@ defmodule Fusebox.Application do
   def start(_type, _args) do
     capture_running_artifact_hash()
 
+    # B-5166: before any handler is added, so no crash report on this host
+    # ever carries a project's secrets (bundle_map, env_content, boot_token).
+    Fusebox.Redact.install()
+
     # Install VictoriaLogs logger handler
     install_logger_handler()
 
