@@ -121,7 +121,7 @@ defmodule Fusebox.HAProxyStaticEdgeReloadTest do
     assert HAProxyRuntime.sync_slots("be_test", ["127.0.0.1"], ctx.target_port) == :ok
     await(fn slots -> Enum.any?(slots, &(&1.name == "srv1" and &1.state == :up)) end)
 
-    # pre-reload merge dump (what dump_server_state does under static edge), reload.
+    # pre-reload merge dump (what save_server_state does under static edge), reload.
     {:ok, live} = HAProxyRuntime.exec("show servers state")
     File.write!(ctx.state, HAProxy.merge_state_dump(live, File.read!(ctx.state)))
     reload(ctx)
