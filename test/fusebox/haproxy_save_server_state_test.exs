@@ -1,10 +1,8 @@
 defmodule Fusebox.HAProxySaveServerStateTest do
   @moduledoc """
-  B-5194: `Fusebox.HAProxy.save_server_state/0` is the one server-state save
-  in front of every HAProxy reload. The haproxy unit's `ExecReload` calls it
-  over `fusebox-ctl eval`, so it must work as a plain function call, report
-  failures instead of raising, and never replace the state file with anything
-  but a real `show servers state` dump.
+  B-5194: `Fusebox.HAProxy.save_server_state/0`, the save `assemble_and_reload`
+  runs before each reload. It reports failures instead of raising and never
+  replaces the state file with anything but a real `show servers state` dump.
 
   A local Unix listener stands in for the Runtime API socket.
   """

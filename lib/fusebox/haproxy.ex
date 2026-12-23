@@ -1624,6 +1624,7 @@ defmodule Fusebox.HAProxy do
           # healthy backends' UP state (`server-state-file` + `load-server-state-
           # from-file global`). Without this a reload resets every server to "down
           # until rise 2", knocking healthy peers out of rotation → both edges 503.
+          # A failed save never blocks the reload (fresh checks instead).
           _ = save_server_state()
           Fusebox.Systemd.action(:reload, "haproxy")
         else
@@ -1650,20 +1651,17 @@ defmodule Fusebox.HAProxy do
   Save HAProxy's live server state (`show servers state`) to the state file, so
   the next reload starts every server in the state it is in now instead of DOWN
   until its checks pass (`load-server-state-from-file global`).
-
-  B-5194: this is the one save for every reload. The haproxy unit's
-  `ExecReload` calls it over `fusebox-ctl eval` before the reload, whoever
-  starts it (Ansible's handler, the certbot hook, an operator, or Fusebox's own
-  `assemble_and_reload`, which also calls it first for hosts whose unit does not
-  carry it yet). It is a plain function, not a GenServer call: the unit's RPC
-  arrives while `assemble_and_reload` waits on `systemctl reload`.
+  `assemble_and_reload` calls it before each reload. Reloads from Ansible's
+  handler and the certbot hook go through `assemble_and_reload` too (core's
+  `haproxy-reassemble`, B-5194), so they save as well.
 
   Returns `:ok` or `{:error, reason}` and never raises. A failure leaves the
   state file as it was; the reload then starts with fresh checks.
 
   Uses `Fusebox.HAProxyRuntime.exec/1` (`:gen_tcp` on the Runtime API socket;
   the hosts have no socat). Writes a temp file and renames it, so HAProxy never
-  reads a partial dump. Only a real dump (version line `1`) is written.
+  reads a partial dump. B-5194: only a real dump (version line `1`) is written;
+  before, any non-empty answer was, including an error text.
 
   B-613: in the static edge a raw dump would overwrite the StaticEdgeCutover
   seed (server-template `srvN` lines with live addresses for a config not yet
