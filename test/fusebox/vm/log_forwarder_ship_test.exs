@@ -42,7 +42,7 @@ defmodule Fusebox.VM.LogForwarderShipTest do
 
   test "forwarded lines carry no ANSI codes and no secrets", %{path: path, vm: vm} do
     File.write!(path, "\e[33m[warning] boom\e[0m\nDB_PASSWORD=hunter2hunter2\n")
-    {entries, _} = LogForwarder.poll_vm(vm, [forward: true] ++ @opts)
+    {entries, _} = LogForwarder.poll_vm(vm, [forward: :all] ++ @opts)
     msgs = Enum.map(entries, & &1["_msg"])
     assert msgs == ["[warning] boom", "DB_PASSWORD=[REDACTED]"]
     assert hd(entries)["level"] == "warning"
@@ -53,7 +53,7 @@ defmodule Fusebox.VM.LogForwarderShipTest do
     refute LogForwarder.forward?()
   end
 
-  describe "per-VM console forwarding (marker in the instance dir)" do
+  describe "per-VM console mode (marker in the instance dir)" do
     setup %{path: path} do
       dir =
         Path.join(
@@ -66,26 +66,89 @@ defmodule Fusebox.VM.LogForwarderShipTest do
       %{dir: dir}
     end
 
-    test "set_console_forwarding/2 writes and clears the marker", %{dir: dir} do
-      refute LogForwarder.console_forwarding?(dir)
+    test "set_console_forwarding/2 records all, system or off", %{dir: dir} do
+      assert LogForwarder.console_forwarding(dir) == :off
+      :ok = LogForwarder.set_console_forwarding(dir, :all)
+      assert LogForwarder.console_forwarding(dir) == :all
+      :ok = LogForwarder.set_console_forwarding(dir, "system")
+      assert LogForwarder.console_forwarding(dir) == :system
       :ok = LogForwarder.set_console_forwarding(dir, true)
-      assert LogForwarder.console_forwarding?(dir)
-      :ok = LogForwarder.set_console_forwarding(dir, false)
-      refute LogForwarder.console_forwarding?(dir)
+      assert LogForwarder.console_forwarding(dir) == :all
+      :ok = LogForwarder.set_console_forwarding(dir, :off)
+      assert LogForwarder.console_forwarding(dir) == :off
       :ok = LogForwarder.set_console_forwarding(dir, nil)
-      refute LogForwarder.console_forwarding?(dir)
+      assert LogForwarder.console_forwarding(dir) == :off
+      :ok = LogForwarder.set_console_forwarding(dir, "junk")
+      assert LogForwarder.console_forwarding(dir) == :off
     end
 
-    test "a VM whose instance dir carries the marker is forwarded", %{dir: dir} do
+    test "an empty marker (written by an earlier build) means all", %{dir: dir} do
+      File.write!(Path.join(dir, "console_forwarding"), "")
+      assert LogForwarder.console_forwarding(dir) == :all
+    end
+
+    test "system mode drops the app's own log lines and keeps the rest", %{dir: dir} do
       log = Path.join(dir, "serial.log")
-      File.write!(log, "\e[1mhello\e[0m\n")
+
+      File.write!(log, """
+      00:46:13.747 module=Foo.Bar [warning] \e[33mslow query\e[0m
+      00:46:13.748 [info] GET /api/x
+      [    1.234567] EXT4-fs (vda): mounted filesystem
+      [   12.000001] Out of memory: Killed process 412 (beam.smp)
+      Kernel pid terminated (application_controller)
+      + exec /opt/app/bin/app start
+      """)
+
+      vm = %VMState{name: "app-0123456789ab", slug: "app", log_path: log, file_size: 0}
+      :ok = LogForwarder.set_console_forwarding(dir, :system)
+
+      {entries, _} =
+        LogForwarder.poll_vm(vm, [forward: LogForwarder.forward_mode(vm)] ++ @opts)
+
+      assert Enum.map(entries, & &1["_msg"]) == [
+               "[    1.234567] EXT4-fs (vda): mounted filesystem",
+               "[   12.000001] Out of memory: Killed process 412 (beam.smp)",
+               "Kernel pid terminated (application_controller)",
+               "+ exec /opt/app/bin/app start"
+             ]
+    end
+
+    test "all mode forwards every line; off forwards none", %{dir: dir} do
+      log = Path.join(dir, "serial.log")
+      File.write!(log, "00:46:13.748 [info] GET /api/x\n\e[1mhello\e[0m\n")
       vm = %VMState{name: "app-0123456789ab", slug: "app", log_path: log, file_size: 0}
 
-      {[], _} = LogForwarder.poll_vm(vm, [forward: LogForwarder.forward_vm?(vm)] ++ @opts)
+      {[], _} = LogForwarder.poll_vm(vm, [forward: LogForwarder.forward_mode(vm)] ++ @opts)
 
-      :ok = LogForwarder.set_console_forwarding(dir, true)
-      {entries, _} = LogForwarder.poll_vm(vm, [forward: LogForwarder.forward_vm?(vm)] ++ @opts)
-      assert Enum.map(entries, & &1["_msg"]) == ["hello"]
+      :ok = LogForwarder.set_console_forwarding(dir, :all)
+      {entries, _} = LogForwarder.poll_vm(vm, [forward: LogForwarder.forward_mode(vm)] ++ @opts)
+      assert Enum.map(entries, & &1["_msg"]) == ["00:46:13.748 [info] GET /api/x", "hello"]
+    end
+  end
+
+  describe "app_log_line?/1" do
+    test "recognises logger output with a time and a level tag" do
+      for line <- [
+            "00:46:13.747 [info] GET /",
+            "00:46:13.747 module=Foo request_id=abc [warning] boom",
+            "2026-12-23 00:46:13.747 [error] x",
+            "2026-12-23T00:46:13.747Z [debug] y",
+            "\e[22m00:46:13.747 [notice] z"
+          ] do
+        assert LogForwarder.app_log_line?(line), line
+      end
+    end
+
+    test "kernel, init and crash output are not app log lines" do
+      for line <- [
+            "[    1.234567] random: crng init done",
+            "Kernel pid terminated (application_controller) ({application_start_failure})",
+            "Crash dump is being written to: erl_crash.dump...done",
+            "+ exec /opt/app/bin/app start",
+            "[info] no time prefix"
+          ] do
+        refute LogForwarder.app_log_line?(line), line
+      end
     end
   end
 

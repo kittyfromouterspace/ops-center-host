@@ -158,10 +158,13 @@ VM's `serial.log`, readable on the host (`Fusebox.VM.logs`) and in the boot-fail
 diagnostic. Reads are capped per poll and the file is truncated when it
 grows past its limit, so a guest cannot exhaust host disk or memory.
 
-The control plane turns forwarding on per VM (deploy option `console_logs`:
-by default for stacks that do not ship their own logs, see the core
-repository's `docs/profiles.md`); `FUSEBOX_FORWARD_SERIAL_LOGS=on` turns it
-on for every VM on the host. Forwarded lines go to the log store.
+The control plane sets a console mode per VM (deploy option `console_logs`,
+default per stack, see the core repository's `docs/profiles.md`): `all`
+forwards every line; `system` forwards everything except the app's own
+logger lines (time + `[level]`), which apps that ship their own logs have
+already sent, so kernel messages, start-script output and crash output still
+arrive; `off` forwards nothing. `FUSEBOX_FORWARD_SERIAL_LOGS=on` forwards
+every line of every VM on the host. Forwarded lines go to the log store.
 They are stripped of ANSI codes and redacted first (values after
 password/secret/token-style keys, `Authorization` headers, passwords in
 URLs, common token shapes, key material), but redaction of free text is best

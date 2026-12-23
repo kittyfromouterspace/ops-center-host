@@ -55,3 +55,15 @@ the Laravel project shipped no logs of its own at all.
   decision and stay off until the next deploy.
 - Fix on the way: the `service` tag kept the 12-hex artifact hash
   (`ops_center_<hash>`), so console lines never sat under their project.
+
+## Three modes (owner, 2026-12-23)
+
+"Off" dropped kernel, init, start-script and crash output along with the
+duplicates. Of ops_center's console, 2,881 of the 2,928 duplicated lines
+were its own logger lines (time + `[level]`); about 485 lines existed only
+on the console (kernel messages, start-up output, OOM/crash lines).
+
+`console_logs` is now `all` | `system` | `off`. `system` drops lines that
+look like the app's logger output and forwards the rest. Defaults (core):
+phoenix/otp `system`, every other stack `all`. The marker file holds the
+mode; an empty marker (first build of this change) means `all`.

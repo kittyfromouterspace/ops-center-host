@@ -4,10 +4,13 @@ defmodule Fusebox.VM.LogForwarder do
 
   Subscribes to VM lifecycle events and tails each running VM's serial.log.
   B-5179: the console is tenant-controlled and bypasses the app's own log
-  redaction, so lines leave the host only when
-  `config :fusebox, :forward_serial_logs` is true; they are then stripped of
-  ANSI codes and redacted (`Fusebox.Redact.redact_line/1`, best effort) and
-  shipped via the LogShipper. Lines are tagged
+  redaction, so what leaves the host follows each VM's console mode
+  (`set_console_forwarding/2`, decided by the control plane): `:all`,
+  `:system` (all but the app's own logger lines, which such apps already
+  ship) or `:off`; `config :fusebox, :forward_serial_logs` forces `:all`.
+  Forwarded lines are stripped of ANSI codes and redacted
+  (`Fusebox.Redact.redact_line/1`, best effort) and shipped via the
+  LogShipper. Lines are tagged
   with `service: <project_slug>` so they appear under the correct project in
   OpsCenter's Signal Intel view.
 
@@ -148,7 +151,7 @@ defmodule Fusebox.VM.LogForwarder do
   defp read_and_ship(vm_state) do
     {entries, new_state} =
       poll_vm(vm_state,
-        forward: forward_vm?(vm_state),
+        forward: forward_mode(vm_state),
         max_read_bytes: @max_read_bytes,
         max_file_bytes: Application.get_env(:fusebox, :serial_log_max_bytes, @max_file_bytes)
       )
@@ -166,29 +169,58 @@ defmodule Fusebox.VM.LogForwarder do
   @marker "console_forwarding"
 
   @doc """
-  Per VM: the control plane decides (deploy option `:console_logs`, from the
-  project's stack profile or its config) and VM.Instance records it at start
-  as a marker file in the instance dir, so it survives a fusebox restart and
-  VM adoption. `true` writes the marker; anything else removes it.
+  B-5179: a VM's console mode — `:all` (every line), `:system` (all but the
+  app's own log lines: kernel, init, start scripts, crash output) or `:off`.
+  The control plane decides (deploy option `:console_logs`, from the
+  project's stack profile or its config); VM.Instance records it at start as
+  a marker in the instance dir, so it survives a fusebox restart and VM
+  adoption. Anything not recognised is `:off`.
   """
-  def set_console_forwarding(instance_dir, true) do
-    File.write(Path.join(instance_dir, @marker), "")
-  end
+  def set_console_forwarding(instance_dir, value) do
+    marker = Path.join(instance_dir, @marker)
 
-  def set_console_forwarding(instance_dir, _off) do
-    case File.rm(Path.join(instance_dir, @marker)) do
-      :ok -> :ok
-      {:error, :enoent} -> :ok
-      err -> err
+    case console_mode(value) do
+      :off ->
+        case File.rm(marker) do
+          :ok -> :ok
+          {:error, :enoent} -> :ok
+          err -> err
+        end
+
+      mode ->
+        File.write(marker, Atom.to_string(mode))
     end
   end
 
-  @doc "Whether the VM whose instance dir this is forwards its console."
-  def console_forwarding?(instance_dir), do: File.exists?(Path.join(instance_dir, @marker))
+  @doc "The console mode recorded in this instance dir."
+  def console_forwarding(instance_dir) do
+    case File.read(Path.join(instance_dir, @marker)) do
+      # An empty marker came from the first build of this change: all.
+      {:ok, ""} -> :all
+      {:ok, content} -> console_mode(String.trim(content))
+      {:error, _} -> :off
+    end
+  end
+
+  defp console_mode(v) when v in [true, :all, "all", "on", "true"], do: :all
+  defp console_mode(v) when v in [:system, "system"], do: :system
+  defp console_mode(_), do: :off
 
   @doc false
-  def forward_vm?(%VMState{log_path: log_path}),
-    do: forward?() or console_forwarding?(Path.dirname(log_path))
+  # The host-wide switch forwards every line of every VM.
+  def forward_mode(%VMState{log_path: log_path}) do
+    if forward?(), do: :all, else: console_forwarding(Path.dirname(log_path))
+  end
+
+  # An app's own logger line: an optional date, a time, optional key=value
+  # metadata, then a [level] tag (Elixir/Erlang console format and most
+  # others). These are what apps that ship their own logs already sent.
+  @app_log_line ~r/^\s*(?:\d{4}-\d{2}-\d{2}[T ])?\d{2}:\d{2}:\d{2}(?:[.,]\d+)?Z?\s+(?:[A-Za-z_][\w.-]*=\S*\s+)*\[(?:debug|info|notice|warn|warning|error|critical|alert|emergency)\]/i
+
+  @doc false
+  def app_log_line?(line) do
+    Regex.match?(@app_log_line, Fusebox.Redact.redact_line(line))
+  end
 
   @doc false
   # One poll of one VM: the log entries to ship and the new tracking state.
@@ -198,13 +230,15 @@ defmodule Fusebox.VM.LogForwarder do
     {lines, new_state} = read_new_lines(vm_state, opts)
 
     entries =
-      if Keyword.get(opts, :forward, false) do
-        lines
-        |> Enum.map(&Fusebox.Redact.redact_line/1)
-        |> Enum.reject(&(&1 == ""))
-        |> Enum.map(&log_entry(vm_state, &1))
-      else
-        []
+      case Keyword.get(opts, :forward, :off) do
+        :off ->
+          []
+
+        mode ->
+          lines
+          |> Enum.map(&Fusebox.Redact.redact_line/1)
+          |> Enum.reject(&(&1 == "" or (mode == :system and app_log_line?(&1))))
+          |> Enum.map(&log_entry(vm_state, &1))
       end
 
     {entries, new_state}
