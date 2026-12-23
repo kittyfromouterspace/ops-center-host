@@ -364,6 +364,15 @@ defmodule Fusebox.VM.Instance do
     # serial.log inside the fusebox-owned instance dir.
     :ok = relax_perms_for_vmm_user(state.name, instance_dir)
 
+    # B-5179: whether this VM's console leaves the host — the control plane's
+    # call (deploy option :console_logs), recorded in the instance dir so
+    # LogForwarder sees it across fusebox restarts.
+    _ =
+      Fusebox.VM.LogForwarder.set_console_forwarding(
+        instance_dir,
+        Keyword.get(state.opts, :console_logs)
+      )
+
     # B-2848: a FRESH per-VM SSH keypair per start, host-side — replaces the
     # fleet-wide exec_key baked into golden images (a committed private key in
     # the ops_center repo granting root@every-VM). The pubkey is injected into

@@ -40,6 +40,9 @@ config :fusebox,
   release_dir: System.get_env("FUSEBOX_RELEASE_DIR") || "/var/lib/firecracker/releases",
   env_dir: System.get_env("FUSEBOX_ENV_DIR") || "/etc/firecracker",
   ssh_key_dir: System.get_env("FUSEBOX_SSH_KEY_DIR"),
+  # B-5179: guest serial console lines leave the host only when "on"
+  # (stripped and redacted, best effort). Default: they stay in serial.log.
+  forward_serial_logs: System.get_env("FUSEBOX_FORWARD_SERIAL_LOGS") in ["on", "true", "1"],
   # Typed privileged helper (docs/security.md). "off" = previous direct-sudo
   # argv, for hosts whose sudoers policy has not been migrated yet.
   priv_helper:

@@ -35,7 +35,8 @@ defmodule Fusebox.VM.StartIntentTest do
         ip: "10.1.1.11",
         persistent: true,
         sidecar_drive: "/var/lib/build_agent/cache/cache.ext4",
-        boot_timeout: 180_000
+        boot_timeout: 180_000,
+        console_logs: true
       ]
 
       assert :ok = StartIntent.record("build-agent-v1", opts)
@@ -49,6 +50,8 @@ defmodule Fusebox.VM.StartIntentTest do
       assert intent.opts[:sidecar_drive] == opts[:sidecar_drive]
       assert intent.opts[:memory] == 12_288
       assert intent.opts[:persistent] == true
+      # B-5179: a relaunch keeps the VM's console-forwarding decision.
+      assert intent.opts[:console_logs] == true
     end
 
     test "clear/1 removes the intent" do
