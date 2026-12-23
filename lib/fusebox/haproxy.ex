@@ -1624,7 +1624,7 @@ defmodule Fusebox.HAProxy do
           # healthy backends' UP state (`server-state-file` + `load-server-state-
           # from-file global`). Without this a reload resets every server to "down
           # until rise 2", knocking healthy peers out of rotation → both edges 503.
-          dump_server_state()
+          _ = save_server_state()
           Fusebox.Systemd.action(:reload, "haproxy")
         else
           :telemetry.execute([:fusebox, :haproxy, :assemble_noop], %{count: 1}, %{})
@@ -1646,43 +1646,80 @@ defmodule Fusebox.HAProxy do
 
   @haproxy_server_state_file "/var/lib/haproxy/server-state"
 
-  # Best-effort: write `show servers state` to the state file atomically before a
-  # reload. Reuses HaproxyRuntime.exec/1 — the same `:gen_tcp` Runtime-API path the
-  # meili pool ops use (NOT socat, which isn't installed on the hosts). A failure
-  # (socket down, empty output) must NEVER block the reload — it degrades to a
-  # fresh-check start (today's behaviour); the .tmp→rename keeps a partial/failed
-  # dump from corrupting the file HAProxy is about to load.
-  #
-  # B-613: in the static edge, a raw dump would OVERWRITE the StaticEdgeCutover
-  # seed (server-template `srvN → live IP` lines for a config not yet reloaded,
-  # or slots the socket has already assigned) with the current `0.0.0.0 disabled`
-  # slot lines → the reload restores empty slots → be_<slug> empty → 503. So under
-  # static edge the dump is MERGED with the existing state file: an unassigned
-  # (0.0.0.0/"-") live slot never clobbers an existing real-address line, and a
-  # slot present only in the file (seed not yet in the running config) is kept.
-  # Invariant: a reload must never leave a server-template slot empty.
-  defp dump_server_state do
+  @doc """
+  Save HAProxy's live server state (`show servers state`) to the state file, so
+  the next reload starts every server in the state it is in now instead of DOWN
+  until its checks pass (`load-server-state-from-file global`).
+
+  B-5194: this is the one save for every reload. The haproxy unit's
+  `ExecReload` calls it over `fusebox-ctl eval` before the reload, whoever
+  starts it (Ansible's handler, the certbot hook, an operator, or Fusebox's own
+  `assemble_and_reload`, which also calls it first for hosts whose unit does not
+  carry it yet). It is a plain function, not a GenServer call: the unit's RPC
+  arrives while `assemble_and_reload` waits on `systemctl reload`.
+
+  Returns `:ok` or `{:error, reason}` and never raises. A failure leaves the
+  state file as it was; the reload then starts with fresh checks.
+
+  Uses `Fusebox.HAProxyRuntime.exec/1` (`:gen_tcp` on the Runtime API socket;
+  the hosts have no socat). Writes a temp file and renames it, so HAProxy never
+  reads a partial dump. Only a real dump (version line `1`) is written.
+
+  B-613: in the static edge a raw dump would overwrite the StaticEdgeCutover
+  seed (server-template `srvN` lines with live addresses for a config not yet
+  reloaded, or slots the socket has already assigned) with `0.0.0.0 disabled`
+  slot lines, and the reload would restore empty slots (503). So under the
+  static edge the dump is merged with the existing file: an unassigned live
+  slot never replaces a line with a real address, and a slot that exists only
+  in the file is kept. A reload must never leave a server-template slot empty.
+  """
+  @spec save_server_state() :: :ok | {:error, term()}
+  def save_server_state do
     state_file =
       Application.get_env(:fusebox, :haproxy_server_state_file, @haproxy_server_state_file)
 
-    tmp = state_file <> ".tmp"
+    tmp = state_file <> ".tmp." <> Integer.to_string(System.unique_integer([:positive]))
 
-    with {:ok, output} when byte_size(output) > 0 <-
-           Fusebox.HAProxyRuntime.exec("show servers state"),
-         content = maybe_merge_state(output, state_file),
-         :ok <- File.write(tmp, content),
-         :ok <- File.rename(tmp, state_file) do
-      :ok
-    else
-      _ ->
-        _ = File.rm(tmp)
+    result =
+      try do
+        with {:ok, output} <- Fusebox.HAProxyRuntime.exec("show servers state"),
+             :ok <- check_state_dump(output),
+             content = maybe_merge_state(output, state_file),
+             :ok <- File.write(tmp, content),
+             :ok <- File.rename(tmp, state_file) do
+          :ok
+        else
+          {:error, reason} -> {:error, reason}
+        end
+      rescue
+        e -> {:error, {:exception, Exception.message(e)}}
+      catch
+        kind, reason -> {:error, {kind, reason}}
+      end
+
+    case result do
+      :ok ->
+        :telemetry.execute([:fusebox, :haproxy, :server_state_saved], %{count: 1}, %{})
         :ok
+
+      {:error, reason} ->
+        _ = File.rm(tmp)
+        Logger.warning("HAProxy server state not saved before reload: #{inspect(reason)}")
+
+        :telemetry.execute([:fusebox, :haproxy, :server_state_failed], %{count: 1}, %{
+          reason: reason
+        })
+
+        {:error, reason}
     end
-  rescue
-    _ -> :ok
-  catch
-    _, _ -> :ok
   end
+
+  # A `show servers state` dump starts with the format version line "1". An
+  # empty answer or an error text ("Permission denied", "Unknown command") must
+  # never replace the file HAProxy is about to load.
+  defp check_state_dump("1\n" <> _), do: :ok
+  defp check_state_dump(""), do: {:error, :empty_state_dump}
+  defp check_state_dump(_other), do: {:error, :not_a_state_dump}
 
   # In static edge, merge the live dump with the existing state file (B-613);
   # otherwise dump the live state verbatim (legacy file model — B-025). Reading
