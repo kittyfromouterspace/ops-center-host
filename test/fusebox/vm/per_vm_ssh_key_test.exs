@@ -199,7 +199,17 @@ defmodule Fusebox.VM.PerVMSshKeyTest do
     setup do
       {:ok, _newly} = Application.ensure_all_started(:ssh)
 
-      dir = Path.join(System.tmp_dir!(), "b2848-loopback-#{:erlang.unique_integer([:positive])}")
+      # B-5178: a fresh directory per run, removed afterwards. unique_integer
+      # restarts with every VM run, so it reused directories left by earlier
+      # runs; ssh-keygen then found the host key and waited on stdin for
+      # "Overwrite (y/n)?" until ExUnit killed the test after 60 s.
+      dir =
+        Path.join(
+          System.tmp_dir!(),
+          "b2848-loopback-#{Base.url_encode64(:crypto.strong_rand_bytes(9))}"
+        )
+
+      on_exit(fn -> File.rm_rf!(dir) end)
       client_dir = Path.join(dir, "client-ssh")
       sysdir = Path.join(dir, "system")
       user_dir = Path.join(dir, "user")
@@ -278,6 +288,61 @@ defmodule Fusebox.VM.PerVMSshKeyTest do
                  timeout: 10_000,
                  port: port
                )
+    end
+  end
+
+  describe "Fusebox.SSH.ssh_exec/3 honours its timeout while connecting (B-5178)" do
+    setup do
+      {:ok, _} = Application.ensure_all_started(:ssh)
+
+      # A peer that accepts TCP and never says a word: no SSH banner.
+      {:ok, listen} = :gen_tcp.listen(0, [:binary, active: false, reuseaddr: true])
+      {:ok, port} = :inet.port(listen)
+      test_pid = self()
+
+      acceptor =
+        spawn(fn ->
+          {:ok, sock} = :gen_tcp.accept(listen)
+          send(test_pid, :accepted)
+
+          receive do
+            :stop -> :gen_tcp.close(sock)
+          end
+        end)
+
+      key_dir =
+        Path.join(
+          System.tmp_dir!(),
+          "b5178-keys-#{Base.url_encode64(:crypto.strong_rand_bytes(9))}"
+        )
+
+      File.mkdir_p!(key_dir)
+
+      on_exit(fn ->
+        send(acceptor, :stop)
+        :gen_tcp.close(listen)
+        File.rm_rf!(key_dir)
+      end)
+
+      %{port: port, key_dir: key_dir}
+    end
+
+    test "a peer that never answers fails within the caller's timeout", %{
+      port: port,
+      key_dir: key_dir
+    } do
+      {elapsed_us, result} =
+        :timer.tc(fn ->
+          Fusebox.SSH.ssh_exec("127.0.0.1", "x",
+            timeout: 1_000,
+            port: port,
+            key_user_dir: key_dir
+          )
+        end)
+
+      assert_received :accepted
+      assert {:error, {:ssh_connect_failed, _}} = result
+      assert elapsed_us < 3_000_000, "took #{div(elapsed_us, 1000)} ms for a 1 s timeout"
     end
   end
 

@@ -129,7 +129,7 @@ defmodule Fusebox.SSH do
         [
           {:user, user_charlist},
           {:user_interaction, false},
-          {:connect_timeout, @connect_timeout}
+          {:connect_timeout, connect_timeout(timeout)}
         ] ++
           host_key_opts(key_user_dir(vm_name)) ++
           ssh_key_opts(key_user_dir: key_user_dir(vm_name))
@@ -196,7 +196,7 @@ defmodule Fusebox.SSH do
       [
         {:user, user_charlist},
         {:user_interaction, false},
-        {:connect_timeout, @connect_timeout}
+        {:connect_timeout, connect_timeout(timeout)}
       ] ++
         host_key_opts(Keyword.get(opts, :key_user_dir)) ++
         ssh_key_opts(key_user_dir: Keyword.get(opts, :key_user_dir))
@@ -238,7 +238,7 @@ defmodule Fusebox.SSH do
       [
         {:user, user_charlist},
         {:user_interaction, false},
-        {:connect_timeout, @connect_timeout}
+        {:connect_timeout, connect_timeout(timeout)}
       ] ++
         host_key_opts(Keyword.get(opts, :key_user_dir)) ++
         ssh_key_opts(key_user_dir: Keyword.get(opts, :key_user_dir))
@@ -388,6 +388,11 @@ defmodule Fusebox.SSH do
         false
     end
   end
+
+  # B-5178: OTP's ssh applies connect_timeout to the TCP connect AND the
+  # handshake. A fixed 10 s made a caller asking for 1 s wait 10 s on a peer
+  # that never answers; never wait longer than the caller's own timeout.
+  defp connect_timeout(timeout), do: min(@connect_timeout, timeout)
 
   defp ssh_key_opts(opts) do
     key_dir =
