@@ -65,15 +65,29 @@ defmodule Fusebox.KernelTruth do
   """
   @spec scan() :: [entry()]
   def scan do
-    case File.ls("/proc") do
+    case scan_checked() do
       {:ok, entries} ->
         entries
-        |> Enum.filter(&numeric?/1)
-        |> Enum.flat_map(&try_read_proc/1)
 
       {:error, reason} ->
         Logger.warning("Fusebox.KernelTruth: cannot list /proc (#{inspect(reason)})")
         []
+    end
+  end
+
+  @doc """
+  Like `scan/0`, but an unreadable process table is `{:error, reason}`
+  instead of `[]`. For callers that act on absence (B-5177: the tap pruner
+  deletes what no VM owns), "cannot tell" must not look like "nothing runs".
+  `proc_dir` is for tests.
+  """
+  @spec scan_checked(Path.t()) :: {:ok, [entry()]} | {:error, File.posix()}
+  def scan_checked(proc_dir \\ "/proc") do
+    with {:ok, entries} <- File.ls(proc_dir) do
+      {:ok,
+       entries
+       |> Enum.filter(&numeric?/1)
+       |> Enum.flat_map(&try_read_proc(proc_dir, &1))}
     end
   end
 
@@ -123,8 +137,8 @@ defmodule Fusebox.KernelTruth do
 
   defp numeric?(name), do: String.match?(name, ~r/^\d+$/)
 
-  defp try_read_proc(pid_str) do
-    path = Path.join(["/proc", pid_str, "cmdline"])
+  defp try_read_proc(proc_dir, pid_str) do
+    path = Path.join([proc_dir, pid_str, "cmdline"])
 
     case File.read(path) do
       {:ok, raw} ->

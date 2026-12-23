@@ -21,6 +21,28 @@ defmodule Fusebox.KernelTruthTest do
     end
   end
 
+  describe "scan_checked/1 (B-5177)" do
+    test "an unreadable process table is an error, not an empty list" do
+      missing = Path.join(System.tmp_dir!(), "no-proc-#{System.unique_integer([:positive])}")
+      assert {:error, :enoent} = KernelTruth.scan_checked(missing)
+    end
+
+    test "a readable process table with no firecracker processes is ok and empty" do
+      dir = Path.join(System.tmp_dir!(), "proc-#{System.unique_integer([:positive])}")
+      File.mkdir_p!(Path.join(dir, "4242"))
+      File.write!(Path.join([dir, "4242", "cmdline"]), "sleep\u00001000\u0000")
+      on_exit(fn -> File.rm_rf!(dir) end)
+      assert {:ok, []} = KernelTruth.scan_checked(dir)
+    end
+
+    test "agrees with scan/0 on this host" do
+      assert {:ok, list} = KernelTruth.scan_checked()
+
+      assert Enum.map(list, & &1.name) |> Enum.sort() ==
+               KernelTruth.scan() |> Enum.map(& &1.name) |> Enum.sort()
+    end
+  end
+
   describe "running?/1 (B-1058)" do
     test "a name no firecracker process carries is not running" do
       refute KernelTruth.running?("definitely-not-a-vm-#{System.unique_integer([:positive])}")

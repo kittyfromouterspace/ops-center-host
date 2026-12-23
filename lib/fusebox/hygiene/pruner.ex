@@ -43,12 +43,45 @@ defmodule Fusebox.Hygiene.Pruner do
   # tap (seen 70 ms after creation): the VM booted with no eth0. So owners
   # include instances still configuring (VMInstanceRegistry), and a tap goes
   # only when it was unowned on two consecutive ticks.
+  #
+  # B-5177: a lookup that fails means "owners unknown", not "no owners". Such
+  # a tick deletes nothing and keeps the candidates, so two failed lookups in
+  # a row can't delete every tap, running VMs' included.
   defp do_prune(previous) do
-    owners = owners(running_vm_names(), registered_vm_names())
-    {delete, candidates} = plan(owners, stale_taps(), previous)
-    Enum.each(delete, &delete_tap/1)
-    candidates
+    running = running_vm_names()
+    registered = registered_vm_names()
+
+    case lookup_error(running, registered) do
+      nil ->
+        {delete, candidates} = tick(running, registered, stale_taps(), previous)
+        Enum.each(delete, &delete_tap/1)
+        candidates
+
+      reason ->
+        Logger.warning("Hygiene.Pruner: skipping this tick, VM lookup failed: #{inspect(reason)}")
+        :telemetry.execute([:fusebox, :pruner, :skipped], %{count: 1}, %{reason: reason})
+        previous
+    end
   end
+
+  @doc false
+  # `{taps to delete now, candidates}` from the two owner lookups
+  # (`{:ok, names}` or `{:error, reason}`). A failed lookup deletes nothing and
+  # carries the previous candidates over unchanged.
+  @spec tick(
+          {:ok, [String.t()]} | {:error, term()},
+          {:ok, [String.t()]} | {:error, term()},
+          [String.t()],
+          MapSet.t(String.t())
+        ) :: {[String.t()], MapSet.t(String.t())}
+  def tick({:ok, running}, {:ok, registered}, taps, previous),
+    do: plan(owners(running, registered), taps, previous)
+
+  def tick(_running, _registered, _taps, previous), do: {[], previous}
+
+  defp lookup_error({:ok, _}, {:ok, _}), do: nil
+  defp lookup_error({:error, reason}, _), do: {:kernel_scan, reason}
+  defp lookup_error(_, {:error, reason}), do: {:instance_registry, reason}
 
   @doc false
   # Pure core: `{taps to delete now, taps unowned this tick}`.
@@ -64,15 +97,17 @@ defmodule Fusebox.Hygiene.Pruner do
   def owners(running, registered), do: MapSet.new(Enum.concat(running, registered))
 
   defp running_vm_names do
-    Enum.map(Fusebox.KernelTruth.scan(), & &1.name)
+    with {:ok, entries} <- Fusebox.KernelTruth.scan_checked() do
+      {:ok, Enum.map(entries, & &1.name)}
+    end
   rescue
-    _ -> []
+    e -> {:error, Exception.message(e)}
   end
 
   defp registered_vm_names do
-    Registry.select(Fusebox.VMInstanceRegistry, [{{:"$1", :_, :_}, [], [:"$1"]}])
+    {:ok, Registry.select(Fusebox.VMInstanceRegistry, [{{:"$1", :_, :_}, [], [:"$1"]}])}
   rescue
-    _ -> []
+    e -> {:error, Exception.message(e)}
   end
 
   defp stale_taps do
