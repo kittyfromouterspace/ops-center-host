@@ -45,3 +45,48 @@ defmodule Fusebox.TelemetryForwarderTest do
     end
   end
 end
+
+defmodule Fusebox.TelemetryForwarderMissingTokenTest do
+  # A destination without a token is a misconfiguration, not local dev: skip
+  # the flush, but say so once rather than staying silent (or warning per flush).
+  use ExUnit.Case, async: false
+
+  import ExUnit.CaptureLog
+
+  alias Fusebox.TelemetryForwarder
+
+  setup do
+    previous =
+      Map.new([:ops_center_url, :internal_api_token], &{&1, Application.get_env(:fusebox, &1)})
+
+    Application.put_env(:fusebox, :ops_center_url, "http://192.0.2.1:4000")
+    Application.put_env(:fusebox, :internal_api_token, "")
+    Fusebox.InternalToken.reset_warning()
+
+    on_exit(fn ->
+      for {key, value} <- previous do
+        if is_nil(value),
+          do: Application.delete_env(:fusebox, key),
+          else: Application.put_env(:fusebox, key, value)
+      end
+    end)
+
+    :ok
+  end
+
+  defp flush_one_event do
+    TelemetryForwarder.handle_telemetry([:fusebox, :vm, :stop], %{count: 1}, %{}, nil)
+    send(Process.whereis(TelemetryForwarder), :flush)
+    :sys.get_state(TelemetryForwarder)
+  end
+
+  test "a flush without a token logs one warning across flushes" do
+    log =
+      capture_log(fn ->
+        flush_one_event()
+        flush_one_event()
+      end)
+
+    assert length(Regex.scan(~r/no internal API token/, log)) == 1
+  end
+end

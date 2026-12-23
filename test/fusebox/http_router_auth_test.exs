@@ -82,15 +82,23 @@ defmodule Fusebox.HttpRouterAuthTest do
     assert Jason.decode!(conn.resp_body)["ingested"] == 1
   end
 
-  test "/ping and /metrics stay open to the bridge" do
-    guest = {10, 1, 4, 9}
+  test "guest sources cannot read /ping or /metrics" do
+    guest = {192, 0, 2, 9}
 
-    ping = from(conn(:get, "/ping"), guest) |> HttpRouter.call([])
+    for path <- ["/ping", "/metrics"] do
+      conn = from(conn(:get, path), guest) |> HttpRouter.call([])
+      assert conn.status == 403, "#{path} should reject a guest"
+      assert conn.halted
+      refute conn.resp_body =~ to_string(node())
+    end
+  end
+
+  test "/ping and /metrics still answer host sources" do
+    ping = from(conn(:get, "/ping"), {127, 0, 0, 1}) |> HttpRouter.call([])
     assert ping.status == 200
 
-    metrics = from(conn(:get, "/metrics"), guest) |> HttpRouter.call([])
+    metrics = from(conn(:get, "/metrics"), {127, 0, 0, 1}) |> HttpRouter.call([])
     assert metrics.status == 200
     refute metrics.resp_body =~ "wiki"
-    refute metrics.resp_body =~ "192.168"
   end
 end

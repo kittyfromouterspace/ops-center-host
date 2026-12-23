@@ -12,15 +12,16 @@ defmodule Fusebox.HttpRouter do
       no legitimate need to read another VM's serial console.
     * `POST /falco/events` — host security events. Host sources only; Falco runs
       on the host and never needs to cross the guest bridge.
-    * `GET /ping` — open health check.
-    * `GET /metrics` — open Prometheus scrape. The payload is host-level BEAM
-      metrics plus the VM count; it carries no per-tenant data.
+    * `GET /ping` — health check. Host sources only: it names the node, and no
+      guest uses it.
+    * `GET /metrics` — Prometheus exposition of host-level BEAM metrics plus the
+      VM count. Host sources only: host internals are no guest's business.
 
   Binding to the fc-bridge gateway isolates the listener from the public
   Internet, but not from mutually untrusted guests. Every mutating or
   data-bearing route above therefore authenticates its caller: readiness is
-  bound to the VM's own IP, and the two host-only routes reject any source that
-  is not one of this host's own addresses. `/ping` and `/metrics` stay open.
+  bound to the VM's own IP, and the host-only routes reject any source that is
+  not one of this host's own addresses. Unknown paths answer 404.
 
   The instance lookup goes through `vm_ip/1`, which tests can replace with
   `Application.put_env(:fusebox, :http_vm_ip_resolver, fun)`.
@@ -66,6 +67,9 @@ defmodule Fusebox.HttpRouter do
 
   defp auth_requirement(%Plug.Conn{method: "POST", path_info: ["falco", "events"]}),
     do: :host
+
+  defp auth_requirement(%Plug.Conn{method: "GET", path_info: ["ping"]}), do: :host
+  defp auth_requirement(%Plug.Conn{method: "GET", path_info: ["metrics"]}), do: :host
 
   defp auth_requirement(_conn), do: :open
 

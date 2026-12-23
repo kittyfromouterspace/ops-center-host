@@ -3,7 +3,10 @@ defmodule Fusebox.Security.Reporter do
   Sends batched security events to OpsCenter.
 
   POSTs to /api/internal/security/events with Bearer token auth.
-  Uses the same HTTP pattern as HeartbeatPump.
+  Uses the same HTTP pattern as HeartbeatPump. Without an internal API token
+  nothing is sent: both calls return `{:error, :missing_token}` and
+  `Fusebox.InternalToken` logs one warning; without an OpsCenter URL they
+  return `{:error, :missing_url}`.
   """
 
   require Logger
@@ -17,17 +20,23 @@ defmodule Fusebox.Security.Reporter do
   def send_batch([]), do: :ok
 
   def send_batch(events) when is_list(events) do
-    payload = %{
-      events: Enum.map(events, &Event.to_json/1),
-      host: hostname(),
-      node: to_string(node()),
-      batch_size: length(events)
-    }
+    case Fusebox.InternalToken.fetch("Fusebox.Security.Reporter") do
+      {:ok, token} ->
+        payload = %{
+          events: Enum.map(events, &Event.to_json/1),
+          host: hostname(),
+          node: to_string(node()),
+          batch_size: length(events)
+        }
 
-    send_with_retry(payload, 0)
+        with_url(fn -> send_with_retry(payload, token, 0) end)
+
+      :missing ->
+        {:error, :missing_token}
+    end
   end
 
-  defp send_with_retry(payload, attempt) when attempt >= @max_retries do
+  defp send_with_retry(payload, _token, attempt) when attempt >= @max_retries do
     Logger.error(
       "Fusebox.Security.Reporter: max retries reached, dropping #{payload.batch_size} events"
     )
@@ -35,8 +44,8 @@ defmodule Fusebox.Security.Reporter do
     {:error, :max_retries}
   end
 
-  defp send_with_retry(payload, attempt) do
-    case do_post(payload) do
+  defp send_with_retry(payload, token, attempt) do
+    case do_post(payload, token) do
       :ok ->
         :ok
 
@@ -48,13 +57,12 @@ defmodule Fusebox.Security.Reporter do
 
         backoff = (@base_backoff_ms * :math.pow(2, attempt)) |> round()
         Process.sleep(backoff)
-        send_with_retry(payload, attempt + 1)
+        send_with_retry(payload, token, attempt + 1)
     end
   end
 
-  defp do_post(payload) do
+  defp do_post(payload, token) do
     url = "#{ops_center_url()}/api/internal/security/events"
-    token = internal_api_token()
 
     headers = [
       {"authorization", "Bearer #{token}"},
@@ -79,29 +87,26 @@ defmodule Fusebox.Security.Reporter do
     end
   end
 
+  # The configured OpsCenter base URL, or nil. No hard-coded fallback: a
+  # host without one skips the request rather than guessing an address.
   defp ops_center_url do
-    heartbeat_url = System.get_env("OPS_CENTER_HEARTBEAT_URL") || ""
+    heartbeat_base =
+      case System.get_env("OPS_CENTER_HEARTBEAT_URL") do
+        url when is_binary(url) and url != "" ->
+          url
+          |> String.replace_suffix("/api/internal/heartbeat", "")
+          |> String.replace_suffix("/heartbeat", "")
 
-    base_url =
-      if heartbeat_url != "" do
-        heartbeat_url
-        |> String.replace_suffix("/api/internal/heartbeat", "")
-        |> String.replace_suffix("/heartbeat", "")
-      else
-        ""
+        _ ->
+          nil
       end
 
-    Application.get_env(:fusebox, :ops_center_url) ||
-      System.get_env("OPS_CENTER_URL") ||
-      base_url ||
-      "http://10.1.1.12:4000"
-  end
-
-  defp internal_api_token do
-    Application.get_env(:fusebox, :internal_api_token) ||
-      System.get_env("OPS_CENTER_INTERNAL_TOKEN") ||
-      System.get_env("INTERNAL_API_TOKEN") ||
-      ""
+    [
+      Application.get_env(:fusebox, :ops_center_url),
+      System.get_env("OPS_CENTER_URL"),
+      heartbeat_base
+    ]
+    |> Enum.find(&(is_binary(&1) and &1 != ""))
   end
 
   # B-106: identify this host by its canonical name (SERVER_NAME — the same
@@ -121,8 +126,19 @@ defmodule Fusebox.Security.Reporter do
     end
   end
 
+  defp with_url(fun) do
+    if ops_center_url(), do: fun.(), else: {:error, :missing_url}
+  end
+
   @spec send_inventory([map()]) :: :ok | {:error, term()}
   def send_inventory(artifacts) when is_list(artifacts) do
+    case Fusebox.InternalToken.fetch("Reporter.send_inventory") do
+      {:ok, token} -> with_url(fn -> post_inventory(artifacts, token) end)
+      :missing -> {:error, :missing_token}
+    end
+  end
+
+  defp post_inventory(artifacts, token) do
     payload = %{
       host: hostname(),
       node: to_string(node()),
@@ -130,7 +146,6 @@ defmodule Fusebox.Security.Reporter do
     }
 
     url = "#{ops_center_url()}/api/internal/artifacts/inventory"
-    token = internal_api_token()
 
     headers = [
       {"authorization", "Bearer #{token}"},
