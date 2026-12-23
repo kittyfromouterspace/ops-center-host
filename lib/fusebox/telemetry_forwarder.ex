@@ -7,8 +7,9 @@ defmodule Fusebox.TelemetryForwarder do
   GenServer and batched. Every @flush_interval_ms (or when the buffer hits
   @max_buffer) the batch is POSTed to OpsCenter.
 
-  Skips silently when OPS_CENTER_URL / OPS_CENTER_INTERNAL_TOKEN are not set
-  (local dev, test) — same pattern as HeartbeatPump and Security.Reporter.
+  Skips silently when no OpsCenter URL is set (local dev). With a URL but no
+  internal API token it also skips, and `Fusebox.InternalToken` logs one
+  warning rather than staying silent.
   """
 
   use GenServer
@@ -124,11 +125,9 @@ defmodule Fusebox.TelemetryForwarder do
 
   defp do_flush(events) do
     url = ops_center_url()
-    token = internal_api_token()
 
-    if blank?(url) or blank?(token) do
-      :ok
-    else
+    with false <- blank?(url),
+         {:ok, token} <- Fusebox.InternalToken.fetch("TelemetryForwarder") do
       payload = Jason.encode!(%{events: Enum.reverse(events)})
 
       headers = [
@@ -147,6 +146,8 @@ defmodule Fusebox.TelemetryForwarder do
           ["#{url}#{@telemetry_path}"]
 
       post_first_success(urls, headers, payload, length(events), [])
+    else
+      _blank_url_or_missing_token -> :ok
     end
   rescue
     e -> Logger.warning("TelemetryForwarder.do_flush crashed: #{inspect(e)}")
@@ -229,13 +230,6 @@ defmodule Fusebox.TelemetryForwarder do
       true ->
         ""
     end
-  end
-
-  defp internal_api_token do
-    Application.get_env(:fusebox, :internal_api_token) ||
-      System.get_env("OPS_CENTER_INTERNAL_TOKEN") ||
-      System.get_env("INTERNAL_API_TOKEN") ||
-      ""
   end
 
   defp blank?(nil), do: true
