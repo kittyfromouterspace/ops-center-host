@@ -374,7 +374,10 @@ defmodule Fusebox.ProcessesTest do
     end
 
     test "a process ignoring the signal is killed after stop_seconds", %{tmp_dir: root} do
-      script = "trap '' TERM; while :; do sleep 0.2; done"
+      # A marker unique to this run: other runs of this test on the same
+      # machine must not be counted.
+      marker = "stubborn-#{System.unique_integer([:positive])}"
+      script = "trap '' TERM; while :; do sleep 0.2; done # #{marker}"
       install(root, [proc(root, "stubborn", script, %{stop_seconds: 1})])
       eventually(fn -> match?(%{instances: [%{running: true}]}, state(root)) end)
       Process.sleep(300)
@@ -382,9 +385,8 @@ defmodule Fusebox.ProcessesTest do
       stop_all(root)
       elapsed = System.monotonic_time(:millisecond) - started
       assert elapsed < 15_000
-      {out, _} = System.cmd("sh", ["-c", "ps -eo args | grep -c \"trap '' TERM\" || true"])
-      # only the grep itself (and its sh -c) may match
-      assert String.to_integer(String.trim(out)) <= 2
+      # pgrep never matches itself; exit 1 = nothing left
+      assert {_, 1} = System.cmd("pgrep", ["-f", marker])
     end
 
     test "process output is discarded, nothing is written beside procsup's own files", %{
