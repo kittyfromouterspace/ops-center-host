@@ -28,3 +28,18 @@ to a second control-plane operation while its VM was still restarting.
 - A lock taken without the option still reports the 120 s default.
 - `apply_config` holds `{:control_plane, slug}` with a TTL above 300 s (an
   adapter stub reads `lock_info` during the restart).
+
+## Decisions during the build
+
+- **An explicit option, not a rule by lock name.** `with_lock/4` and
+  `acquire/3` take `stale_after_ms:`, so each caller states what it needs and
+  every lock that doesn't still gets the 120 s default.
+- **15 minutes for the four `{:control_plane, slug}` uses.** Core gives up on
+  the RPC after 300 s, but the host keeps going and must stay fenced until it
+  finishes.
+- **Fixed in passing:** the force-release warning logged `held_since` (a
+  monotonic timestamp) as `held_ms`. It now logs the real held time and the
+  TTL.
+- **Left alone:** `{:distribute, …}` and the `{:meili_*}` locks can also run
+  long under the 120 s default. They don't fence a VM restart, so they're a
+  follow-up rather than part of this fix.

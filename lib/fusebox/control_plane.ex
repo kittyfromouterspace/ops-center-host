@@ -37,6 +37,12 @@ defmodule Fusebox.ControlPlane do
   @artifact_dir_default "/var/lib/firecracker/artifacts"
   @apply_version_lock_timeout_ms 600_000
   @apply_config_lock_timeout_ms 120_000
+  # B-5299: how long a control-plane operation may hold {:control_plane, slug}
+  # before LockManager's stale check force-releases it. The default 120 s cut
+  # apply_config off mid-restart (a ~5 min env write + restart + health gate on
+  # 2026-12-24), letting a second operation in. A crashed holder is still
+  # released at once through its monitor; this bounds only a hung one.
+  @control_plane_lock_opts [stale_after_ms: 900_000]
   @register_artifact_lock_timeout_ms 600_000
   @hash_chunk_size 1024 * 1024
 
@@ -89,19 +95,24 @@ defmodule Fusebox.ControlPlane do
       source_ref: short(opts[:source_ref])
     )
 
-    LockManager.with_lock({:control_plane, slug}, @apply_version_lock_timeout_ms, fn ->
-      with :ok <- ensure_artifact_on_disk(artifact_path),
-           :fast_path_miss <- maybe_fast_path(adapter, slug, artifact_path, config_hash) do
-        do_apply_version(adapter, slug, artifact_hash, config_hash, artifact_path, opts)
-      else
-        :ok ->
-          log("apply_version converged via fast path", slug, artifact: short(artifact_hash))
-          :ok
+    LockManager.with_lock(
+      {:control_plane, slug},
+      @apply_version_lock_timeout_ms,
+      @control_plane_lock_opts,
+      fn ->
+        with :ok <- ensure_artifact_on_disk(artifact_path),
+             :fast_path_miss <- maybe_fast_path(adapter, slug, artifact_path, config_hash) do
+          do_apply_version(adapter, slug, artifact_hash, config_hash, artifact_path, opts)
+        else
+          :ok ->
+            log("apply_version converged via fast path", slug, artifact: short(artifact_hash))
+            :ok
 
-        {:error, _} = err ->
-          err
+          {:error, _} = err ->
+            err
+        end
       end
-    end)
+    )
   end
 
   @doc """
@@ -152,20 +163,25 @@ defmodule Fusebox.ControlPlane do
       replica_servers: replica_servers
     )
 
-    LockManager.with_lock({:control_plane, slug}, @apply_version_lock_timeout_ms, fn ->
-      with :ok <- ensure_artifact_on_disk(tarball_path),
-           {:ok, peer_nodes} <- resolve_peer_nodes(replica_servers),
-           :ok <- ensure_tarball_on_peers(tarball_path, artifact_hash, peer_nodes),
-           :ok <- deploy_to_peers(slug, tarball_path, install_dir, peer_nodes, artifact_hash),
-           :ok <- deploy_locally(slug, tarball_path, install_dir, artifact_hash) do
-        log("apply_version_bare_metal scheduled", slug,
-          artifact: short(artifact_hash),
-          peers: length(peer_nodes)
-        )
+    LockManager.with_lock(
+      {:control_plane, slug},
+      @apply_version_lock_timeout_ms,
+      @control_plane_lock_opts,
+      fn ->
+        with :ok <- ensure_artifact_on_disk(tarball_path),
+             {:ok, peer_nodes} <- resolve_peer_nodes(replica_servers),
+             :ok <- ensure_tarball_on_peers(tarball_path, artifact_hash, peer_nodes),
+             :ok <- deploy_to_peers(slug, tarball_path, install_dir, peer_nodes, artifact_hash),
+             :ok <- deploy_locally(slug, tarball_path, install_dir, artifact_hash) do
+          log("apply_version_bare_metal scheduled", slug,
+            artifact: short(artifact_hash),
+            peers: length(peer_nodes)
+          )
 
-        :ok
+          :ok
+        end
       end
-    end)
+    )
   end
 
   # Stream the tarball to each peer that doesn't already have it on
@@ -728,65 +744,70 @@ defmodule Fusebox.ControlPlane do
       vm: new_vm_name
     )
 
-    LockManager.with_lock({:control_plane, slug}, @apply_version_lock_timeout_ms, fn ->
-      t0 = System.monotonic_time(:millisecond)
+    LockManager.with_lock(
+      {:control_plane, slug},
+      @apply_version_lock_timeout_ms,
+      @control_plane_lock_opts,
+      fn ->
+        t0 = System.monotonic_time(:millisecond)
 
-      result =
-        cond do
-          # B-115: honour the documented idempotency contract (§3.4.1).
-          # The named VM is content-addressed, so if a firecracker process
-          # with this exact name is already running, this artifact is
-          # already started — return :ok without rm-rf'ing + re-copying its
-          # rootfs. Without this, a re-dispatch (e.g. after the OpsCenter
-          # 90s RPC timeout fired while a multi-GB cold copy on HDD md2 was
-          # still running) tore down the just-booted VM and re-copied,
-          # driving the 2026-06-07 retry-copy thrash. The lock serialises a
-          # genuinely in-flight first copy; this short-circuits the retry
-          # once that copy has produced a running VM.
-          vm_already_running?(adapter, new_vm_name) ->
-            log("start_vm_for_version idempotent no-op — VM already running", slug,
-              vm: new_vm_name,
-              artifact: short(artifact_hash)
-            )
+        result =
+          cond do
+            # B-115: honour the documented idempotency contract (§3.4.1).
+            # The named VM is content-addressed, so if a firecracker process
+            # with this exact name is already running, this artifact is
+            # already started — return :ok without rm-rf'ing + re-copying its
+            # rootfs. Without this, a re-dispatch (e.g. after the OpsCenter
+            # 90s RPC timeout fired while a multi-GB cold copy on HDD md2 was
+            # still running) tore down the just-booted VM and re-copied,
+            # driving the 2026-06-07 retry-copy thrash. The lock serialises a
+            # genuinely in-flight first copy; this short-circuits the retry
+            # once that copy has produced a running VM.
+            vm_already_running?(adapter, new_vm_name) ->
+              log("start_vm_for_version idempotent no-op — VM already running", slug,
+                vm: new_vm_name,
+                artifact: short(artifact_hash)
+              )
 
-            :ok
+              :ok
 
-          true ->
-            do_start_vm_for_version(
-              adapter,
-              slug,
-              artifact_hash,
-              artifact_path,
-              new_vm_name,
-              opts
-            )
-        end
+            true ->
+              do_start_vm_for_version(
+                adapter,
+                slug,
+                artifact_hash,
+                artifact_path,
+                new_vm_name,
+                opts
+              )
+          end
 
-      # B-005: emit [:fusebox, :vm, :start] from the control-plane level so
-      # the swap orchestration outcome is visible (the lower-level vm.ex emit
-      # only fires when the firecracker process successfully boots — it misses
-      # image-inject or start_app failures).
-      {outcome, reason} =
-        case result do
-          :ok -> {:ok, nil}
-          {:error, r} -> {:error, r}
-        end
+        # B-005: emit [:fusebox, :vm, :start] from the control-plane level so
+        # the swap orchestration outcome is visible (the lower-level vm.ex emit
+        # only fires when the firecracker process successfully boots — it misses
+        # image-inject or start_app failures).
+        {outcome, reason} =
+          case result do
+            :ok -> {:ok, nil}
+            {:error, r} -> {:error, r}
+          end
 
-      # B-445 §A: `project_slug`/`vm_name`/`server_name`/`placement_name` added
-      # so ops_center can persist this as the `:total` span next to the
-      # per-step rows. `slug` is kept for wire compatibility with any consumer
-      # (or in-flight buffered batch) still reading the old key.
-      :telemetry.execute(
-        [:fusebox, :vm, :start],
-        %{duration_ms: System.monotonic_time(:millisecond) - t0},
-        Map.merge(
-          step_ctx(slug, artifact_hash, new_vm_name, opts),
-          %{slug: slug, outcome: outcome, reason: reason}
+        # B-445 §A: `project_slug`/`vm_name`/`server_name`/`placement_name` added
+        # so ops_center can persist this as the `:total` span next to the
+        # per-step rows. `slug` is kept for wire compatibility with any consumer
+        # (or in-flight buffered batch) still reading the old key.
+        :telemetry.execute(
+          [:fusebox, :vm, :start],
+          %{duration_ms: System.monotonic_time(:millisecond) - t0},
+          Map.merge(
+            step_ctx(slug, artifact_hash, new_vm_name, opts),
+            %{slug: slug, outcome: outcome, reason: reason}
+          )
         )
-      )
 
-      result
-    end)
+        result
+      end
+    )
   end
 
   # The actual start sequence, run only when the target VM is not already
@@ -1488,24 +1509,29 @@ defmodule Fusebox.ControlPlane do
 
     log("apply_config", slug, config: short(config_hash))
 
-    LockManager.with_lock({:control_plane, slug}, @apply_config_lock_timeout_ms, fn ->
-      with {:ok, vm} <- locate_vm(adapter, slug, opts) do
-        previous = capture_env(slug, opts)
+    LockManager.with_lock(
+      {:control_plane, slug},
+      @apply_config_lock_timeout_ms,
+      @control_plane_lock_opts,
+      fn ->
+        with {:ok, vm} <- locate_vm(adapter, slug, opts) do
+          previous = capture_env(slug, opts)
 
-        with :ok <- adapter.write_env(slug, opts),
-             :ok <- adapter.restart_vm(vm.name, opts),
-             :ok <- config_health_gate(adapter, vm.name, opts) do
-          log("apply_config ok", slug, vm: vm.name)
-          :ok
+          with :ok <- adapter.write_env(slug, opts),
+               :ok <- adapter.restart_vm(vm.name, opts),
+               :ok <- config_health_gate(adapter, vm.name, opts) do
+            log("apply_config ok", slug, vm: vm.name)
+            :ok
+          else
+            {:error, reason} = err ->
+              restore_env(previous, slug, reason)
+              err
+          end
         else
-          {:error, reason} = err ->
-            restore_env(previous, slug, reason)
-            err
+          {:error, _} = err -> err
         end
-      else
-        {:error, _} = err -> err
       end
-    end)
+    )
   end
 
   # B-899, manifest §2.8 (fusebox is a primitive library, not a controller — the
