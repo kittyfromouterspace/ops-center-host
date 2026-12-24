@@ -1522,6 +1522,15 @@ defmodule Fusebox.ControlPlane do
         with {:ok, vm} <- locate_vm(adapter, slug, opts) do
           previous = capture_env(slug, opts)
 
+          # B-51: a config-only apply keeps the running version, so the schema
+          # is migrated already; migrate only when the database settings moved.
+          opts =
+            Keyword.put(
+              opts,
+              :run_migrations,
+              migrate_for_config?(previous_bytes(previous), opts[:env_content], opts)
+            )
+
           with :ok <- adapter.write_env(slug, opts),
                :ok <-
                  adapter.restart_vm(
@@ -1591,6 +1600,43 @@ defmodule Fusebox.ControlPlane do
   # no-op, so there is nothing to undo. `:unreadable` when the file exists but we
   # could not read it: we must NOT guess, because restoring wrong bytes is worse
   # than leaving the new ones.
+  @doc """
+  B-51: whether a config apply runs `bin/migrate`. The control plane sends
+  `migrate_if_env_changed: prefixes`: a config-only apply keeps the running
+  version, so migrate only when an env key starting with one of the prefixes
+  differs between the previous env and the new one, or when there is no
+  readable previous env. Without it, `:run_migrations` (default true) decides.
+  """
+  @spec migrate_for_config?(String.t() | nil, String.t() | nil, keyword()) :: boolean()
+  def migrate_for_config?(previous, new, opts) do
+    case Keyword.get(opts, :migrate_if_env_changed) do
+      prefixes when is_list(prefixes) and prefixes != [] ->
+        is_nil(previous) or is_nil(new) or env_keys(previous, prefixes) != env_keys(new, prefixes)
+
+      _ ->
+        Keyword.get(opts, :run_migrations, true)
+    end
+  end
+
+  defp env_keys(content, prefixes) do
+    content
+    |> String.split(["\r\n", "\n"])
+    |> Enum.map(&String.trim/1)
+    |> Enum.reject(&(&1 == "" or String.starts_with?(&1, "#")))
+    |> Enum.map(&String.replace_prefix(&1, "export ", ""))
+    |> Enum.flat_map(fn line ->
+      case String.split(line, "=", parts: 2) do
+        [key, value] -> [{String.trim(key), value}]
+        _ -> []
+      end
+    end)
+    |> Enum.filter(fn {key, _} -> String.starts_with?(key, prefixes) end)
+    |> Map.new()
+  end
+
+  defp previous_bytes({:restore, _path, bytes}), do: bytes
+  defp previous_bytes(_), do: nil
+
   defp capture_env(slug, opts) do
     case Keyword.get(opts, :env_content) do
       nil ->
