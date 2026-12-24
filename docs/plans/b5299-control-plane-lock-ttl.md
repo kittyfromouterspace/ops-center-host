@@ -43,3 +43,24 @@ to a second control-plane operation while its VM was still restarting.
 - **Left alone:** `{:distribute, …}` and the `{:meili_*}` locks can also run
   long under the 120 s default. They don't fence a VM restart, so they're a
   follow-up rather than part of this fix.
+
+## Added: a config apply that cannot hang past the caller
+
+Evidence from the same rollout: two of three `apply_config` attempts on a
+generic-stack (non-BEAM) project hung right after the env push, until the
+control plane's 300 s RPC gave up. The host's restart allowed 600 s.
+
+- **Generic restart script:** `bin/migrate` (480 s), `bin/prestart` (240 s)
+  and `bin/<release> daemon` (60 s) run under `timeout`. The daemon gets
+  `</dev/null` and its output goes to `$RELEASE_TMP/daemon.log`, so a child
+  that keeps the exec's stdout/stderr open no longer holds the SSH exec open
+  (BEAM's `run_erl` detaches, which is why the Elixir path never hit this). The
+  test reproduces the hang: a daemon whose child sleeps 6 s held the script
+  6 s before the fix.
+- **`apply_config` restarts within 240 s** unless the caller passes its own
+  `:timeout`. A longer restart then fails on the host, the env rollback runs,
+  and the control plane gets the real error instead of a bare `:timeout`.
+- **`DefaultAdapter.restart_vm` forwards `:run_migrations` and `:timeout`**
+  through a public `restart_opts/1`. Before, it dropped both, so every config
+  apply ran migrate and prestart. Whether core asks to skip migrations is B-51
+  (ops-center session), which builds on this forwarding.

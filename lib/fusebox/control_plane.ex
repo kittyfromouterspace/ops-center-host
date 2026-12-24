@@ -43,6 +43,11 @@ defmodule Fusebox.ControlPlane do
   # 2026-12-24), letting a second operation in. A crashed holder is still
   # released at once through its monitor; this bounds only a hung one.
   @control_plane_lock_opts [stale_after_ms: 900_000]
+  # B-5299: the control plane gives apply_config 300 s. A restart that runs
+  # longer is not waited for there, so stop it here first: the env file is then
+  # rolled back and the caller gets the real error instead of a bare :timeout.
+  # A caller that passes its own :timeout keeps it.
+  @apply_config_restart_timeout_ms 240_000
   @register_artifact_lock_timeout_ms 600_000
   @hash_chunk_size 1024 * 1024
 
@@ -1518,7 +1523,11 @@ defmodule Fusebox.ControlPlane do
           previous = capture_env(slug, opts)
 
           with :ok <- adapter.write_env(slug, opts),
-               :ok <- adapter.restart_vm(vm.name, opts),
+               :ok <-
+                 adapter.restart_vm(
+                   vm.name,
+                   Keyword.put_new(opts, :timeout, @apply_config_restart_timeout_ms)
+                 ),
                :ok <- config_health_gate(adapter, vm.name, opts) do
             log("apply_config ok", slug, vm: vm.name)
             :ok

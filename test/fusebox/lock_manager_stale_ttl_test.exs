@@ -24,6 +24,7 @@ defmodule Fusebox.LockManagerStaleTtlTest do
         {:lock_info, LockManager.lock_info({:control_plane, String.trim_trailing(name, "-vm")})}
       )
 
+      send(Keyword.fetch!(opts, :test_pid), {:restart_timeout, Keyword.get(opts, :timeout)})
       :ok
     end
 
@@ -85,5 +86,13 @@ defmodule Fusebox.LockManagerStaleTtlTest do
     assert :ok = ControlPlane.apply_config(slug, "cfg", adapter: TtlAdapter, test_pid: self())
     assert_receive {:lock_info, %{stale_after_ms: ttl}}
     assert ttl > 300_000
+  end
+
+  test "apply_config bounds the restart below the control plane's 300 s RPC" do
+    slug = "ttl-app-#{System.unique_integer([:positive])}"
+
+    assert :ok = ControlPlane.apply_config(slug, "cfg", adapter: TtlAdapter, test_pid: self())
+    assert_receive {:restart_timeout, timeout}
+    assert is_integer(timeout) and timeout < 300_000
   end
 end
