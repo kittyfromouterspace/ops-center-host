@@ -274,19 +274,27 @@ defmodule Fusebox.ControlPlane.DefaultAdapter do
     # "ops_center_2f879d791031" and then can't find the env file at
     # /etc/firecracker/<slug>.env (returns :enoent). Apply_config callers
     # (OpsCenter actuator) pass the correct values; honor them.
-    restart_opts =
-      []
-      |> maybe_put(:release_name, Keyword.get(opts, :release_name))
-      |> maybe_put(:env_file, Keyword.get(opts, :env_file))
-      |> maybe_put(:boot_token, Keyword.get(opts, :boot_token))
-      |> maybe_put(:ops_center_url, Keyword.get(opts, :ops_center_url))
-      |> maybe_put(:stack, Keyword.get(opts, :stack))
-
-    case VM.restart_app(name, restart_opts) do
+    case VM.restart_app(name, restart_opts(opts)) do
       {:ok, _} -> :ok
       :ok -> :ok
       {:error, _} = err -> err
     end
+  end
+
+  @doc false
+  # B-5299: also forward :run_migrations and :timeout. Without them every
+  # apply_config ran bin/migrate + bin/prestart (restart_app defaults to true)
+  # under restart_app's 600 s default, longer than the control plane's 300 s
+  # apply_config RPC: the host kept working after the caller had given up.
+  def restart_opts(opts) do
+    []
+    |> maybe_put(:release_name, Keyword.get(opts, :release_name))
+    |> maybe_put(:env_file, Keyword.get(opts, :env_file))
+    |> maybe_put(:boot_token, Keyword.get(opts, :boot_token))
+    |> maybe_put(:ops_center_url, Keyword.get(opts, :ops_center_url))
+    |> maybe_put(:stack, Keyword.get(opts, :stack))
+    |> maybe_put(:run_migrations, Keyword.get(opts, :run_migrations))
+    |> maybe_put(:timeout, Keyword.get(opts, :timeout))
   end
 
   @impl true

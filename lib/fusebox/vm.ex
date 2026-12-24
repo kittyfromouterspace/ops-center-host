@@ -1270,6 +1270,17 @@ defmodule Fusebox.VM do
   # shim contract: `bin/<release> stop|daemon`, `bin/migrate`,
   # `bin/prestart`, pidfile at /run/app.pid. Stability = pidfile pid
   # appears and does not change (the beam.smp analogue).
+  #
+  # B-5299: every step is bounded and the daemon gets no stdio of the SSH exec.
+  # A daemon whose process keeps the exec's stdout/stderr open holds the exec
+  # open (BEAM's run_erl detaches; a shim need not): on 2026-12-24 two of three
+  # apply_config attempts on a generic-stack project hung after the env push
+  # until the control plane's 300 s RPC gave up. `bin/migrate` keeps the most
+  # room (a migration may legitimately run minutes, B-284).
+  @generic_migrate_timeout_s 480
+  @generic_prestart_timeout_s 240
+  @generic_daemon_timeout_s 60
+
   @doc false
   def generic_restart_cmd(release_name, run_migrations?) do
     migrate =
@@ -1278,7 +1289,7 @@ defmodule Fusebox.VM do
         # not run against a schema it was not written for. The tail lands
         # in last_swap_error. Same exit code as the BEAM script (B-5146).
         "if [ -f /opt/app/bin/migrate ]; then " <>
-          "  if ! run_as sh /opt/app/bin/migrate > \"$RELEASE_TMP\"/migrate.log 2>&1; then " <>
+          "  if ! run_as timeout #{@generic_migrate_timeout_s} sh /opt/app/bin/migrate </dev/null > \"$RELEASE_TMP\"/migrate.log 2>&1; then " <>
           "    echo 'fusebox: migrate failed — tail of $RELEASE_TMP/migrate.log:' >&2; " <>
           "    tail -n 40 \"$RELEASE_TMP\"/migrate.log >&2 2>/dev/null; exit #{@migrate_failed_exit}; " <>
           "  fi; " <>
@@ -1300,12 +1311,12 @@ defmodule Fusebox.VM do
       migrate <>
       "__m migrated; " <>
       "if [ -x /opt/app/bin/prestart ]; then " <>
-      "  if ! run_as /opt/app/bin/prestart > \"$RELEASE_TMP\"/prestart.log 2>&1; then " <>
+      "  if ! run_as timeout #{@generic_prestart_timeout_s} /opt/app/bin/prestart </dev/null > \"$RELEASE_TMP\"/prestart.log 2>&1; then " <>
       "    echo 'fusebox: prestart failed — tail of $RELEASE_TMP/prestart.log:' >&2; " <>
       "    tail -n 40 \"$RELEASE_TMP\"/prestart.log >&2 2>/dev/null; exit 1; " <>
       "  fi; " <>
       "fi; " <>
-      "run_as /opt/app/bin/#{release_name} daemon; " <>
+      "run_as timeout #{@generic_daemon_timeout_s} /opt/app/bin/#{release_name} daemon </dev/null > \"$RELEASE_TMP\"/daemon.log 2>&1; " <>
       "__m daemon_spawned; " <>
       "appeared=0; first_pid=; " <>
       "for _i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30; do " <>

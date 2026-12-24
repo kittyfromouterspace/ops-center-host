@@ -6,9 +6,12 @@ defmodule Fusebox.LockManager do
   Locks are held by a caller PID and monitored. If the caller crashes
   (or the remote node disconnects), the lock is automatically released.
 
-  Additionally, locks older than `@stale_lock_ttl_ms` are force-released
-  on a periodic timer. This prevents hung remote RPCs or missed `:DOWN`
-  messages from deadlocking the system indefinitely.
+  Additionally, a lock held longer than its stale TTL is force-released on a
+  periodic timer. This prevents hung remote RPCs or missed `:DOWN` messages
+  from deadlocking the system indefinitely. The TTL is 120 s unless the
+  acquirer passes `stale_after_ms:` (B-5299): a control-plane operation that
+  restarts a VM legitimately holds its lock for minutes, and force-releasing
+  it mid-restart let a second operation in.
 
   Lock names follow the convention:
     {:vm, "my-app-v123"}     - VM lifecycle operations
@@ -19,7 +22,8 @@ defmodule Fusebox.LockManager do
 
   require Logger
 
-  # Locks held longer than this are considered stale and force-released.
+  # Locks held longer than this are considered stale and force-released,
+  # unless the acquirer passed its own `stale_after_ms:`.
   @stale_lock_ttl_ms :timer.seconds(120)
   @check_interval_ms :timer.seconds(30)
 
@@ -34,13 +38,17 @@ defmodule Fusebox.LockManager do
 
   Returns {:ok, ref} on success where ref is used to release the lock.
   Returns {:error, :timeout} if the lock cannot be acquired within the timeout.
+
+  Options: `stale_after_ms:` how long the lock may be held before the stale
+  check force-releases it (default 120 s).
   """
-  @spec acquire(term(), pos_integer()) :: {:ok, reference()} | {:error, :timeout}
-  def acquire(name, timeout \\ 30_000) do
+  @spec acquire(term(), pos_integer(), keyword()) :: {:ok, reference()} | {:error, :timeout}
+  def acquire(name, timeout \\ 30_000, opts \\ []) do
     ref = make_ref()
+    ttl = Keyword.get(opts, :stale_after_ms, @stale_lock_ttl_ms)
 
     try do
-      GenServer.call(__MODULE__, {:acquire, name, ref, self()}, timeout)
+      GenServer.call(__MODULE__, {:acquire, name, ref, self(), ttl}, timeout)
     catch
       :exit, {:timeout, _} ->
         holder_info =
@@ -76,7 +84,13 @@ defmodule Fusebox.LockManager do
   """
   @spec with_lock(term(), pos_integer(), (-> term())) :: term() | {:error, :timeout}
   def with_lock(name, timeout \\ 30_000, fun) when is_function(fun, 0) do
-    case acquire(name, timeout) do
+    with_lock(name, timeout, [], fun)
+  end
+
+  @doc "As `with_lock/3`, with `acquire/3`'s options (`stale_after_ms:`)."
+  @spec with_lock(term(), pos_integer(), keyword(), (-> term())) :: term() | {:error, :timeout}
+  def with_lock(name, timeout, opts, fun) when is_list(opts) and is_function(fun, 0) do
+    case acquire(name, timeout, opts) do
       {:ok, ref} ->
         try do
           fun.()
@@ -89,6 +103,10 @@ defmodule Fusebox.LockManager do
     end
   end
 
+  @doc "`:free`, or the holder, how long it has held the lock, its stale TTL and the waiters."
+  @spec lock_info(term()) :: :free | map()
+  def lock_info(name), do: GenServer.call(__MODULE__, {:lock_info, name})
+
   # Server callbacks
 
   @impl true
@@ -97,17 +115,17 @@ defmodule Fusebox.LockManager do
 
     {:ok,
      %{
-       # name => {holder_pid, holder_ref, monitor_ref, lock_ref}
+       # name => {holder_pid, lock_ref, monitor_ref, held_since, stale_after_ms}
        locks: %{},
        # ref => name (for release lookup)
        refs: %{},
-       # name => [{pid, ref, from}] (waiting callers)
+       # name => [{pid, ref, from, stale_after_ms}] (waiting callers)
        waiters: %{}
      }}
   end
 
   @impl true
-  def handle_call({:acquire, name, ref, pid}, from, state) do
+  def handle_call({:acquire, name, ref, pid, ttl}, from, state) do
     case Map.get(state.locks, name) do
       nil ->
         # Lock is free, grant immediately
@@ -123,13 +141,13 @@ defmodule Fusebox.LockManager do
 
         new_state = %{
           state
-          | locks: Map.put(state.locks, name, {pid, ref, mon_ref, start_time}),
+          | locks: Map.put(state.locks, name, {pid, ref, mon_ref, start_time, ttl}),
             refs: Map.put(state.refs, ref, name)
         }
 
         {:reply, {:ok, ref}, new_state}
 
-      {holder_pid, _ref, _mon, held_since} ->
+      {holder_pid, _ref, _mon, held_since, _held_ttl} ->
         # Lock is held, add to waiters
         held_ms = div(System.monotonic_time(:microsecond) - held_since, 1_000)
         waiters = Map.get(state.waiters, name, [])
@@ -141,7 +159,7 @@ defmodule Fusebox.LockManager do
           waiters: length(waiters) + 1
         )
 
-        new_waiters = Map.put(state.waiters, name, waiters ++ [{pid, ref, from}])
+        new_waiters = Map.put(state.waiters, name, waiters ++ [{pid, ref, from, ttl}])
         {:noreply, %{state | waiters: new_waiters}}
     end
   end
@@ -152,10 +170,10 @@ defmodule Fusebox.LockManager do
         nil ->
           :free
 
-        {holder_pid, _ref, _mon, held_since} ->
+        {holder_pid, _ref, _mon, held_since, ttl} ->
           held_ms = div(System.monotonic_time(:microsecond) - held_since, 1_000)
           waiters = length(Map.get(state.waiters, name, []))
-          %{holder: holder_pid, held_ms: held_ms, waiters: waiters}
+          %{holder: holder_pid, held_ms: held_ms, stale_after_ms: ttl, waiters: waiters}
       end
 
     {:reply, info, state}
@@ -170,19 +188,19 @@ defmodule Fusebox.LockManager do
   def handle_info({:DOWN, _mon_ref, :process, pid, _reason}, state) do
     # Find and release all locks held by this pid
     {to_release, _remaining} =
-      Enum.split_with(state.locks, fn {_name, {holder_pid, _ref, _mon, _time}} ->
+      Enum.split_with(state.locks, fn {_name, {holder_pid, _ref, _mon, _time, _ttl}} ->
         holder_pid == pid
       end)
 
     new_state =
-      Enum.reduce(to_release, state, fn {_name, {_pid, ref, _mon, _time}}, acc ->
+      Enum.reduce(to_release, state, fn {_name, {_pid, ref, _mon, _time, _ttl}}, acc ->
         do_release_by_ref(ref, acc)
       end)
 
     # Also remove this pid from any waiter lists
     new_waiters =
       Map.new(new_state.waiters, fn {name, waiters} ->
-        {name, Enum.reject(waiters, fn {wpid, _ref, _from} -> wpid == pid end)}
+        {name, Enum.reject(waiters, fn {wpid, _ref, _from, _ttl} -> wpid == pid end)}
       end)
       |> Enum.reject(fn {_name, waiters} -> waiters == [] end)
       |> Map.new()
@@ -195,15 +213,16 @@ defmodule Fusebox.LockManager do
     now = System.monotonic_time(:microsecond)
 
     stale =
-      Enum.filter(state.locks, fn {_name, {_pid, _ref, _mon, held_since}} ->
-        div(now - held_since, 1_000) > @stale_lock_ttl_ms
+      Enum.filter(state.locks, fn {_name, {_pid, _ref, _mon, held_since, ttl}} ->
+        div(now - held_since, 1_000) > ttl
       end)
 
     new_state =
-      Enum.reduce(stale, state, fn {name, {_pid, ref, _mon, held_ms}}, acc ->
+      Enum.reduce(stale, state, fn {name, {_pid, ref, _mon, held_since, ttl}}, acc ->
         Logger.warning("LockManager: force-releasing stale lock",
           lock: inspect(name),
-          held_ms: held_ms
+          held_ms: div(now - held_since, 1_000),
+          stale_after_ms: ttl
         )
 
         do_release_by_ref(ref, acc)
@@ -226,7 +245,7 @@ defmodule Fusebox.LockManager do
         # Demonitor the old holder
         held_ms =
           case Map.get(state.locks, name) do
-            {_pid, ^ref, mon_ref, held_since} ->
+            {_pid, ^ref, mon_ref, held_since, _ttl} ->
               Process.demonitor(mon_ref, [:flush])
               div(System.monotonic_time(:microsecond) - held_since, 1_000)
 
@@ -252,7 +271,7 @@ defmodule Fusebox.LockManager do
       [] ->
         state
 
-      [{pid, ref, from} | rest] ->
+      [{pid, ref, from, ttl} | rest] ->
         if Process.alive?(pid) do
           mon_ref = Process.monitor(pid)
           start_time = System.monotonic_time(:microsecond)
@@ -268,7 +287,7 @@ defmodule Fusebox.LockManager do
 
           %{
             state
-            | locks: Map.put(state.locks, name, {pid, ref, mon_ref, start_time}),
+            | locks: Map.put(state.locks, name, {pid, ref, mon_ref, start_time, ttl}),
               refs: Map.put(state.refs, ref, name),
               waiters: new_waiters
           }
