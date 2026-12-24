@@ -13,6 +13,7 @@ core repo, `docs/plans/b46-background-processes.md`. This repo adds:
   item single-quoted, pushes them, starts or reloads `procsup`, removes
   `replicas: one` processes from sibling VMs of the project first, and reads
   state.
-- `Fusebox.ControlPlane.apply_processes/2`: the RPC entry point.
-- `Fusebox.ProcessPump`: posts process state to core every 30 s.
+- `Fusebox.ControlPlane.apply_processes/3`, `process_state/2`, `project_vm/1`:
+  the RPC entry points. Core pulls the state (no host-side pump; see the core
+  plan).
 - `Fusebox.VM.stop_app/2`: runs `procsup stop-all` before the shim's `stop`.
