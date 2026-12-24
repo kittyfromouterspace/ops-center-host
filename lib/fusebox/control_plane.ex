@@ -2873,6 +2873,26 @@ defmodule Fusebox.ControlPlane do
   defp short(nil), do: "—"
   defp short(s) when is_binary(s), do: String.slice(s, 0, 12)
 
+  # --- B-46: declared background processes ------------------------------------
+
+  @doc """
+  Install a project's background-process spec into `vm_name` and start or
+  reload the guest supervisor. Core's sync calls this; the spec is validated
+  again here (see `Fusebox.Processes`).
+  """
+  @spec apply_processes(slug(), String.t(), map()) :: :ok | {:error, term()}
+  def apply_processes(slug, vm_name, spec) when is_binary(slug) and is_binary(vm_name) do
+    Fusebox.Processes.apply(slug, vm_name, spec)
+  end
+
+  @doc "Read supervisor and instance state of `vm_name` (a VM of `slug`)."
+  @spec process_state(slug(), String.t()) :: {:ok, map()} | {:error, term()}
+  def process_state(slug, vm_name) when is_binary(slug) and is_binary(vm_name) do
+    if Fusebox.HeartbeatPump.slug_from_vm_name(vm_name) == slug,
+      do: Fusebox.Processes.read_state(vm_name),
+      else: {:error, {:vm_not_of_project, vm_name, slug}}
+  end
+
   defp log(label, slug, fields) do
     Logger.info("Fusebox.ControlPlane #{label}", [{:slug, slug} | fields])
   end

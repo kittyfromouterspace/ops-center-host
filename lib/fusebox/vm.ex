@@ -826,6 +826,11 @@ defmodule Fusebox.VM do
     budget_ms = Keyword.get(opts, :timeout, Fusebox.Config.app_stop_budget_ms())
     budget_s = max(div(budget_ms, 1000), 1)
 
+    # B-46: declared background processes first, with their own stop signal and
+    # grace (a queue worker finishes its current job), before the app goes away.
+    # Fail-open like the rest of this function.
+    _ = Fusebox.Processes.stop_all(vm_name, Keyword.take(opts, [:exec]))
+
     command =
       "pkill -x heart 2>/dev/null; " <>
         "timeout #{budget_s} /opt/app/bin/#{release_name} stop 2>/dev/null; " <>
@@ -834,7 +839,9 @@ defmodule Fusebox.VM do
     # The SSH timeout is deliberately larger than the in-guest `timeout` so the
     # bound that fires is the guest's (which yields a clean exit) rather than the
     # channel's (which yields an ambiguous teardown).
-    case Fusebox.SSH.exec(vm_name, command, timeout: budget_ms + 5_000) do
+    exec = Keyword.get(opts, :exec, &Fusebox.SSH.exec/3)
+
+    case exec.(vm_name, command, timeout: budget_ms + 5_000) do
       {:ok, _} ->
         Logger.info("Guest app stopped orderly before VM destroy (B-1004)",
           vm: vm_name,
