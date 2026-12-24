@@ -141,8 +141,10 @@ defmodule Fusebox.TelemetryForwarder do
       # reporting on: on 2026-08-07 host5 logged 58 consecutive
       # `OpsCenter returned 503` here, and the `write_did_not_take` event that
       # described the very fault was among the payloads that could not get out.
+      # B-40: peers' VMs too when this host runs none, so telemetry stays
+      # on the mesh.
       urls =
-        Fusebox.HeartbeatPump.direct_ops_center_urls(@telemetry_path) ++
+        Fusebox.OpsCenterUrls.internal(@telemetry_path) ++
           ["#{url}#{@telemetry_path}"]
 
       post_first_success(urls, headers, payload, length(events), [])

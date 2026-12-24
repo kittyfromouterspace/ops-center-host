@@ -98,16 +98,27 @@ defmodule Fusebox.HostFactsPump do
   # The host-facts endpoints are the heartbeat endpoints with their path swapped
   # to `host_facts`. The primary is the ops_center VM's fc-bridge IP (already a
   # direct, HAProxy-bypassing address); the fallback is the public HAProxy vhost.
-  # Unlike the liveness pump (B-142) we do NOT also scan for live ops_center VM
-  # IPs — host facts are non-liveness, so the configured primary+fallback is
-  # enough and keeps this process free of the VM-registry dependency.
+  # B-40: the internal ops_center URLs (as the liveness pump uses) now come
+  # first, so these calls stay off the public edge.
   @doc false
   @spec endpoints(keyword()) :: [String.t()]
   def endpoints(cfg) do
-    [cfg[:endpoint], cfg[:fallback_endpoint]]
+    configured =
+      [cfg[:endpoint], cfg[:fallback_endpoint]]
+      |> Enum.reject(&blank?/1)
+      |> Enum.map(&swap_path/1)
+      |> Enum.reject(&is_nil/1)
+
+    # B-40: internal ops_center URLs first (local VMs, else peers' over the
+    # mesh), so the facts and the watched-units fetch don't go out to the
+    # public edge and back. `:internal_urls` replaces the lookup in tests.
+    internal =
+      Keyword.get_lazy(cfg, :internal_urls, fn ->
+        Fusebox.OpsCenterUrls.internal(@host_facts_path)
+      end)
+
+    (internal ++ configured)
     |> Enum.reject(&blank?/1)
-    |> Enum.map(&swap_path/1)
-    |> Enum.reject(&is_nil/1)
     |> Enum.uniq()
   end
 
