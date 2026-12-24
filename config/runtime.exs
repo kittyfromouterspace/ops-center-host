@@ -224,7 +224,12 @@ config :fusebox, Fusebox.VictoriaLogs.Logger, level: :info
 config :fusebox, Fusebox.HeartbeatPump,
   endpoint: System.get_env("OPS_CENTER_HEARTBEAT_URL"),
   fallback_endpoint: System.get_env("OPS_CENTER_HEARTBEAT_FALLBACK_URL"),
-  token: System.get_env("OPS_CENTER_INTERNAL_TOKEN"),
+  # B-39: the host's own grant when set, else the shared bearer.
+  token:
+    (case String.trim(System.get_env("OPS_CENTER_HOST_GRANT") || "") do
+       "" -> System.get_env("OPS_CENTER_INTERNAL_TOKEN")
+       grant -> grant
+     end),
   server_name: System.get_env("SERVER_NAME"),
   interval_ms: String.to_integer(System.get_env("HEARTBEAT_INTERVAL_MS") || "10000")
 
