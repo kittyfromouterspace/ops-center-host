@@ -496,6 +496,8 @@ defmodule Fusebox.VM do
   """
   @spec stop(String.t(), keyword()) :: :ok | {:error, term()}
   def stop(name, opts \\ []) do
+    # B-44: end a running cron command cleanly (TERM, grace) before the VM goes.
+    :ok = Fusebox.CronCommand.drain(name)
     start_time = System.monotonic_time(:microsecond)
 
     Fusebox.LockManager.with_lock({:vm, name}, 30_000, fn ->
@@ -817,6 +819,8 @@ defmodule Fusebox.VM do
   """
   @spec stop_app(String.t(), keyword()) :: :ok | {:error, term()}
   def stop_app(vm_name, opts \\ []) do
+    # B-44: a running cron command ends (TERM, grace) before the app stops.
+    :ok = Fusebox.CronCommand.drain(vm_name)
     slug = vm_name_to_slug(vm_name)
     release_name = Keyword.get(opts, :release_name, slug)
     budget_ms = Keyword.get(opts, :timeout, Fusebox.Config.app_stop_budget_ms())

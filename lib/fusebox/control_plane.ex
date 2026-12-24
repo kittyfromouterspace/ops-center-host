@@ -2015,6 +2015,16 @@ defmodule Fusebox.ControlPlane do
   end
 
   @doc """
+  B-44: run one declared cron command (kind B) in `slug`'s VM at `vm_ip` on
+  this host. The spec is validated here (argv list, caps); the command runs
+  as the app's run user with its output discarded. See `Fusebox.CronCommand`.
+  """
+  @spec run_cron_command(String.t(), String.t(), map()) ::
+          {:ok, map()} | {:error, {:not_started | :lost, term()}}
+  def run_cron_command(slug, vm_ip, spec) when is_binary(slug) and is_binary(vm_ip),
+    do: Fusebox.CronCommand.run(slug, vm_ip, spec)
+
+  @doc """
   B-279: quiesce the configured build VM's index writer to a consistent
   `data.ms` so a ZFS snapshot is LMDB-consistent, returning the build's
   high-water-mark.
