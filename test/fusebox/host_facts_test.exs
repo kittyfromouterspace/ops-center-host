@@ -327,6 +327,18 @@ defmodule Fusebox.HostFactsTest do
              ]
     end
 
+    test "B-40: internal ops_center URLs come before the configured ones" do
+      cfg = [
+        endpoint: "https://ops-center.example.com/api/internal/heartbeat",
+        internal_urls: ["http://172.20.1.5:4000/api/internal/host_facts"]
+      ]
+
+      assert HostFactsPump.endpoints(cfg) == [
+               "http://172.20.1.5:4000/api/internal/host_facts",
+               "https://ops-center.example.com/api/internal/host_facts"
+             ]
+    end
+
     test "empty when nothing configured" do
       assert HostFactsPump.endpoints([]) == []
       assert HostFactsPump.endpoints(endpoint: "", fallback_endpoint: nil) == []

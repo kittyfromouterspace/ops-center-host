@@ -61,9 +61,14 @@ defmodule Fusebox.Security.Reporter do
     end
   end
 
+  # B-40: internal ops_center URLs first, the configured URL last.
   defp do_post(payload, token) do
-    url = "#{ops_center_url()}/api/internal/security/events"
+    "/api/internal/security/events"
+    |> Fusebox.OpsCenterUrls.candidates([ops_center_url()])
+    |> Fusebox.OpsCenterUrls.post_first(&post_events(&1, payload, token))
+  end
 
+  defp post_events(url, payload, token) do
     headers = [
       {"authorization", "Bearer #{token}"},
       {"content-type", "application/json"}
@@ -126,8 +131,11 @@ defmodule Fusebox.Security.Reporter do
     end
   end
 
+  # A host with no configured URL can still reach an internal ops_center VM (B-40).
   defp with_url(fun) do
-    if ops_center_url(), do: fun.(), else: {:error, :missing_url}
+    if ops_center_url() || Fusebox.OpsCenterUrls.internal("/") != [],
+      do: fun.(),
+      else: {:error, :missing_url}
   end
 
   @spec send_inventory([map()]) :: :ok | {:error, term()}
@@ -145,8 +153,12 @@ defmodule Fusebox.Security.Reporter do
       artifacts: artifacts
     }
 
-    url = "#{ops_center_url()}/api/internal/artifacts/inventory"
+    "/api/internal/artifacts/inventory"
+    |> Fusebox.OpsCenterUrls.candidates([ops_center_url()])
+    |> Fusebox.OpsCenterUrls.post_first(&post_inventory_to(&1, payload, token))
+  end
 
+  defp post_inventory_to(url, payload, token) do
     headers = [
       {"authorization", "Bearer #{token}"},
       {"content-type", "application/json"}
