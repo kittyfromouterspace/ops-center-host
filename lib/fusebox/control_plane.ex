@@ -2885,6 +2885,28 @@ defmodule Fusebox.ControlPlane do
     Fusebox.Processes.apply(slug, vm_name, spec)
   end
 
+  @doc """
+  The name of `slug`'s VM on this host, or `{:error, :no_vm}` when the registry
+  holds none in any state. Core moves a `replicas: :one` process off this host
+  on `:no_vm`, so unlike `vm_running?/2` this is not fail-safe-to-false: a
+  registry failure raises, the RPC fails, and core keeps the assignment.
+  A running VM is preferred when the registry holds more than one (a swap).
+  """
+  @spec project_vm(slug()) :: {:ok, String.t()} | {:error, :no_vm}
+  def project_vm(slug) when is_binary(slug) do
+    node()
+    |> Fusebox.VMRegistry.list_on_node()
+    |> Enum.map(fn vm -> {to_string(vm[:name] || ""), vm[:status]} end)
+    |> Enum.filter(fn {name, _} ->
+      name != "" and Fusebox.HeartbeatPump.slug_from_vm_name(name) == slug
+    end)
+    |> Enum.sort_by(fn {_, status} -> if status == :running, do: 0, else: 1 end)
+    |> case do
+      [{name, _} | _] -> {:ok, name}
+      [] -> {:error, :no_vm}
+    end
+  end
+
   @doc "Read supervisor and instance state of `vm_name` (a VM of `slug`)."
   @spec process_state(slug(), String.t()) :: {:ok, map()} | {:error, term()}
   def process_state(slug, vm_name) when is_binary(slug) and is_binary(vm_name) do

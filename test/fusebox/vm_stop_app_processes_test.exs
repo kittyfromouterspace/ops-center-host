@@ -66,3 +66,16 @@ defmodule Fusebox.ControlPlaneProcessesTest do
              })
   end
 end
+
+defmodule Fusebox.ControlPlaneProjectVmTest do
+  # B-46: core moves a replicas: one process only on {:error, :no_vm}; anything
+  # uncertain must not look like "no VM".
+  use ExUnit.Case, async: false
+
+  test "no VM of the project in the registry: :no_vm" do
+    assert {:error, :no_vm} =
+             Fusebox.ControlPlane.project_vm(
+               "no-such-project-#{System.unique_integer([:positive])}"
+             )
+  end
+end
