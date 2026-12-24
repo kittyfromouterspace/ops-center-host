@@ -97,6 +97,8 @@ defmodule Fusebox.Application do
 
         # Task supervisor for async operations
         {Task.Supervisor, name: Fusebox.TaskSupervisor},
+        # B-44: running cron commands per VM, so a VM stop can drain them first
+        Fusebox.CronCommand,
 
         # Minimal HTTP server for VM init scripts
         {Bandit,
