@@ -1352,7 +1352,10 @@ defmodule Fusebox.VM do
     # makes ownership survive recycle/snapshot-restore (the B-094/B-279 concern).
     # The `stat %U` guard skips the recursive chown when the dir is ALREADY
     # app-owned, so a big data.ms isn't walked on every restart — only on the
-    # first non-root boot (or after a fresh recreate).
+    # first non-root boot (or after a fresh recreate). It also looks one level
+    # down: a sidecar mounted AT /home/app is chowned non-recursively above, so
+    # its mount point is app-owned while what a root-run release wrote inside
+    # (an agent's ~/.asdf) is not; that must still be chowned (B-18).
     # The env values are read by SOURCING /etc/app.env in a command-substitution
     # subshell, never by grep|cut|tr: B-1456 switched the file to a literal
     # single-quote codec (every value, always), which only round-trips when the
@@ -1383,7 +1386,8 @@ defmodule Fusebox.VM do
       "  [ -d /var/log/app ] && chown -R \"$APP_RUN_USER\":\"$APP_RUN_USER\" /var/log/app 2>/dev/null; " <>
       "  _wp=$(. \"$APP_ENV_FILE\" 2>/dev/null; printf '%s %s' \"$SIDECAR_MOUNT\" \"$APP_WRITABLE_PATHS\"); " <>
       "  for _d in $_wp; do " <>
-      "    if [ -n \"$_d\" ] && [ -e \"$_d\" ] && [ \"$(stat -c %U \"$_d\" 2>/dev/null)\" != \"$APP_RUN_USER\" ]; then " <>
+      "    if [ -n \"$_d\" ] && [ -e \"$_d\" ] && { [ \"$(stat -c %U \"$_d\" 2>/dev/null)\" != \"$APP_RUN_USER\" ] || " <>
+      "      [ -n \"$(find \"$_d\" -mindepth 1 -maxdepth 1 ! -user \"$APP_RUN_USER\" 2>/dev/null | head -n 1)\" ]; }; then " <>
       "      echo \"fusebox: chown -R $_d -> $APP_RUN_USER (B-367)\" >&2; " <>
       "      chown -R \"$APP_RUN_USER\":\"$APP_RUN_USER\" \"$_d\" 2>/dev/null || true; " <>
       "    fi; " <>
