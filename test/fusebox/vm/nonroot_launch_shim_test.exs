@@ -208,5 +208,59 @@ defmodule Fusebox.VM.NonrootLaunchShimTest do
       assert out =~ "chown:#{scratch}"
       refute out =~ "'#{scratch}'"
     end
+
+    # A sidecar mounted AT the app's HOME (/home/app): the shim chowns HOME
+    # itself (non-recursively) before the writable-paths loop, so the mount
+    # point is already app-owned and a stat-only guard skipped the recursive
+    # chown, leaving what a root-run release wrote there (an agent's ~/.asdf)
+    # root-owned for good. The guard must also look one level down.
+    defp sidecar_at_home(top_owner, root_owned_child?) do
+      tmp = Path.join(System.tmp_dir!(), "home-sidecar-#{:erlang.unique_integer([:positive])}")
+      File.mkdir_p!(tmp)
+      home = Path.join(tmp, "home")
+      File.mkdir_p!(Path.join(home, ".asdf"))
+      env_file = Path.join(tmp, "app.env")
+      File.write!(env_file, "APP_RUN_USER='app'\nSIDECAR_MOUNT='#{home}'\n")
+
+      stubs = %{
+        "su-exec" => "#!/bin/sh\nu=$1; shift\nexec \"$@\"\n",
+        "id" => "#!/bin/sh\nexit 0\n",
+        "stat" => "#!/bin/sh\necho #{top_owner}\n",
+        # find: report the root-owned child, or nothing when all is owned.
+        "find" =>
+          if(root_owned_child?,
+            do: "#!/bin/sh\necho #{home}/.asdf\n",
+            else: "#!/bin/sh\nexit 0\n"
+          ),
+        "chown" =>
+          "#!/bin/sh\nr=; for a in \"$@\"; do case \"$a\" in -R) r=R;; :*|*:*) ;; *) echo \"chown$r:$a\";; esac; done\nexit 0\n"
+      }
+
+      for {name, body} <- stubs do
+        File.write!(Path.join(tmp, name), body)
+        File.chmod!(Path.join(tmp, name), 0o755)
+      end
+
+      on_exit(fn -> File.rm_rf!(tmp) end)
+
+      env = [
+        {"PATH", tmp <> ":" <> System.get_env("PATH", "/usr/bin:/bin")},
+        {"APP_ENV_FILE", env_file}
+      ]
+
+      {out, code} = run_sealed(@shim <> "run_as true", env)
+      assert code == 0
+      {out, home}
+    end
+
+    test "an app-owned mount point with a root-owned child is chowned recursively" do
+      {out, home} = sidecar_at_home("app", true)
+      assert out =~ "chownR:#{home}"
+    end
+
+    test "a fully app-owned sidecar is not walked again" do
+      {out, home} = sidecar_at_home("app", false)
+      refute out =~ "chownR:#{home}"
+    end
   end
 end
