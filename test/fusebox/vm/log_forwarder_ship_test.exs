@@ -154,7 +154,7 @@ defmodule Fusebox.VM.LogForwarderShipTest do
 
   test "the service tag is the project slug, without the artifact hash" do
     assert LogForwarder.vm_name_to_slug("ops-center-77a6da46e752") == "ops_center"
-    assert LogForwarder.vm_name_to_slug("space-5244152eaae8") == "space"
+    assert LogForwarder.vm_name_to_slug("webapp-5244152eaae8") == "webapp"
     assert LogForwarder.vm_name_to_slug("my-app-v1712800000") == "my_app"
   end
 end

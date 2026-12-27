@@ -2,7 +2,7 @@
 
 ## Problem
 
-A VM that failed to start (`link-master <tap> br-space: Device does not
+A VM that failed to start (`link-master <tap> br-webapp: Device does not
 exist`) crashed `Fusebox.VM.Instance` three times. Each crash report printed
 the full GenServer state, and `state.opts` carried the RPC's `bundle_map`:
 the project's secret values ended up in the log store.

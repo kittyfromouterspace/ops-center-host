@@ -45,8 +45,8 @@ defmodule Fusebox.VM.InstanceStartNetworkTest do
     end
 
     test "a missing bridge is an error before any tap is created", %{dir: dir, sudo: sudo} do
-      assert {:error, {:cluster_bridge_missing, "br-space"}} =
-               Instance.setup_cluster_tap("c-spac-1", "br-space", "02:00:00:00:00:01", nil,
+      assert {:error, {:cluster_bridge_missing, "br-webapp"}} =
+               Instance.setup_cluster_tap("c-weba-1", "br-webapp", "02:00:00:00:00:01", nil,
                  sudo: sudo,
                  net_dir: dir
                )
@@ -55,16 +55,16 @@ defmodule Fusebox.VM.InstanceStartNetworkTest do
     end
 
     test "with the bridge present the tap is set up", %{dir: dir, sudo: sudo} do
-      File.mkdir_p!(Path.join(dir, "br-space"))
+      File.mkdir_p!(Path.join(dir, "br-webapp"))
 
       assert :ok =
-               Instance.setup_cluster_tap("c-spac-1", "br-space", "02:00:00:00:00:01", nil,
+               Instance.setup_cluster_tap("c-weba-1", "br-webapp", "02:00:00:00:00:01", nil,
                  sudo: sudo,
                  net_dir: dir
                )
 
-      assert_received {:sudo, "tap-add", ["c-spac-1"]}
-      assert_received {:sudo, "link-master", ["c-spac-1", "br-space"]}
+      assert_received {:sudo, "tap-add", ["c-weba-1"]}
+      assert_received {:sudo, "link-master", ["c-weba-1", "br-webapp"]}
     end
 
     test "a failing step is an error naming the step, not a crash", %{dir: dir} do
